@@ -116,6 +116,10 @@ async function start(name, apply) {
     status("上一个操作还没跑完");
     return;
   }
+  if (name !== "doctor" && batchNameParts($("batch").value.trim()).length > 1) {
+    status("当前批次名像两段拼接，请先从下拉重新选择");
+    return;
+  }
   const args = argsFor(name);
   if (args === null) return;
 
@@ -312,12 +316,68 @@ async function refreshRootStatus() {
   }
 }
 
+/// 一个名字里出现多段 `YYYY-M-D-`，说明是两个批次名被拼在一起了。
+function batchNameParts(name) {
+  const s = (name || "").trim();
+  if (!s) return [];
+  const re = /\d{4}-\d{1,2}-\d{1,2}-/g;
+  const starts = [];
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    starts.push(m.index);
+    if (starts.length > 10) break;
+  }
+  if (starts.length < 2) return [s];
+  const parts = [];
+  for (let i = 0; i < starts.length; i++) {
+    parts.push(s.slice(starts[i], i + 1 < starts.length ? starts[i + 1] : s.length));
+  }
+  return parts;
+}
+
+let batchWarningActive = false;
+let batchSaveTimer = null;
+
+function showBatchWarning(parts, cleared = false) {
+  batchWarningActive = true;
+  const chip = $("batch-state");
+  chip.hidden = false;
+  chip.textContent = cleared ? "名字像两段拼接，请重选" : "名字像两段拼接";
+  chip.className = "state-chip err";
+  chip.title = "可能是：" + parts.join(" / ") + "，请从下拉重新选择一个";
+  status(
+    cleared
+      ? `检测到保存的批次名像两段拼接（${parts.join(" / ")}），已清空，请从下拉重新选择`
+      : `批次名像两段拼接（${parts.join(" / ")}），请只保留一个；这个值不会被执行或保存`
+  );
+}
+
+function persistBatch() {
+  clearTimeout(batchSaveTimer);
+  batchSaveTimer = setTimeout(async () => {
+    const v = $("batch").value.trim();
+    // 拼接出来的坏值不落盘，免得下次打开又恢复
+    if (batchNameParts(v).length > 1) return;
+    try {
+      await invoke("set_batch", { batch: v });
+    } catch (e) {
+      status("保存当前批次失败：" + e);
+    }
+  }, 600);
+}
+
 /// 当前批次是否存在，决定「新建…」按钮和标签的样式。
 function updateBatchState() {
   const name = $("batch").value.trim();
   const chip = $("batch-state");
   const btn = $("new-batch-open");
+  const parts = batchNameParts(name);
+  if (parts.length > 1) {
+    showBatchWarning(parts);
+    return;
+  }
   if (!name) {
+    if (batchWarningActive) return;
     chip.hidden = true;
     btn.classList.remove("needs-create");
     $("new-pop-title").textContent = "建一个批次";
@@ -359,6 +419,10 @@ function updateBatchLabels() {
 // ---------------------------------------------------------------- 设置页
 
 async function saveSettings() {
+  if (batchNameParts($("batch").value.trim()).length > 1) {
+    settingsHint("当前批次名像两段拼接，请先改成一个完整的批次名再保存。", "err");
+    return;
+  }
   const dirs = {
     raw: $("dir-raw").value.trim(),
     jpg: $("dir-jpg").value.trim(),
@@ -743,11 +807,15 @@ async function boot() {
     }, 500);
   });
   $("batch").addEventListener("input", () => {
+    batchWarningActive = false;
     closeBatchMenu();
     onInputsChanged();
     updateBatchState();
     scheduleStatus();
+    persistBatch();
   });
+  // 聚焦时全选：避免在旧批次名后面接着输入，变成两个名字拼在一起
+  $("batch").addEventListener("focus", () => $("batch").select());
   $("src").addEventListener("input", onInputsChanged);
   $("dedupe").addEventListener("change", onInputsChanged);
   $("verify").addEventListener("change", onInputsChanged);
@@ -821,7 +889,16 @@ async function boot() {
   S.configPath = st.config_path;
 
   $("root").value = st.root || "";
-  $("batch").value = st.batch || "";
+  const savedBatch = st.batch || "";
+  const savedParts = batchNameParts(savedBatch);
+  if (savedParts.length > 1) {
+    $("batch").value = "";
+    showBatchWarning(savedParts, true);
+    // 顺手把配置里的坏值清掉，下次打开不再出现
+    invoke("set_batch", { batch: "" }).catch(() => {});
+  } else {
+    $("batch").value = savedBatch;
+  }
   $("dir-raw").value = st.dirs.raw || "";
   $("dir-jpg").value = st.dirs.jpg || "";
   $("dir-ed").value = st.dirs.ed || "";
@@ -838,7 +915,11 @@ async function boot() {
     await loadPreview(b0);
   }
   await refreshStatus();
-  status("就绪");
+  status(
+    batchWarningActive
+      ? "请从下拉重新选择批次（原保存值像两段拼接）"
+      : "就绪"
+  );
 }
 
 boot().catch((e) => {

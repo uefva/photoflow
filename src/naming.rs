@@ -163,6 +163,12 @@ pub fn check_batch_name(name: &str) -> Result<(), String> {
         if loc.contains(' ') {
             return Err("地点含空格，建议用 - 或 _".into());
         }
+        if has_embedded_date(&loc) {
+            return Err(
+                "地点里又出现了一个日期，看起来是两个批次名拼在一起了；请只保留一个批次名"
+                    .into(),
+            );
+        }
         return Ok(());
     }
 
@@ -175,6 +181,35 @@ pub fn check_batch_name(name: &str) -> Result<(), String> {
     }
 
     Err("不符合 YYYY-MM-DD-地点 格式".into())
+}
+
+/// 在「地点」部分里再找到一段 `YYYY-M-D-`，就认定是两个批次名被拼接了。
+/// 例如 `2026-05-16-库姆贝尔峰2026-03-21-阳台山`。
+fn has_embedded_date(s: &str) -> bool {
+    let cs: Vec<char> = s.chars().collect();
+    let digit = |c: char| c.is_ascii_digit();
+    let mut i = 0usize;
+    while i + 5 <= cs.len() {
+        let year_ok = (0..4).all(|k| digit(cs[i + k])) && cs[i + 4] == '-';
+        if year_ok {
+            let mut j = i + 5;
+            while j < cs.len() && j < i + 7 && digit(cs[j]) {
+                j += 1;
+            }
+            let month_ok = j > i + 5 && cs.get(j) == Some(&'-');
+            if month_ok {
+                let mut k = j + 1;
+                while k < cs.len() && k < j + 3 && digit(cs[k]) {
+                    k += 1;
+                }
+                if k > j + 1 && cs.get(k) == Some(&'-') {
+                    return true;
+                }
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 fn loose_match(cs: &[char]) -> Option<(i32, u32, u32, String)> {
@@ -503,6 +538,15 @@ mod tests {
         assert!(check_batch_name("2026-13-01-不存在").unwrap_err().contains("日期不存在"));
         assert!(check_batch_name("2026-02-30-不存在").unwrap_err().contains("日期不存在"));
         assert!(check_batch_name("2026-11-26-梧桐 山").unwrap_err().contains("空格"));
+    }
+
+    #[test]
+    fn rejects_two_batch_names_glued_together() {
+        let err = check_batch_name("2026-05-16-库姆贝尔峰2026-03-21-阳台山").unwrap_err();
+        assert!(err.contains("两个批次名"), "{err}");
+        // 地点里只有一个日期时不能被误伤
+        assert!(check_batch_name("2026-05-16-库姆贝尔峰").is_ok());
+        assert!(check_batch_name("2026-11-26-梧桐岛+西湾红树林").is_ok());
     }
 
     #[test]

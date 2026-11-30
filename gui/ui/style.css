@@ -579,6 +579,7 @@ h2 {
 .state-chip[hidden] { display: none; }
 .state-chip.ok { background: #e8f4ee; color: var(--ok); }
 .state-chip.warn { background: #fdf3dc; color: var(--warn); }
+.state-chip.err { background: #fbe9ea; color: var(--err); }
 
 button.small.needs-create {
   border-color: var(--ink);

@@ -182,6 +182,15 @@ fn dir_view(dir: &Path) -> DirView {
     }
 }
 
+/// 只更新「当前批次」并落盘。界面切换批次时自动调用，避免下次打开又恢复旧值。
+#[tauri::command]
+pub fn set_batch(batch: String) -> Result<(), String> {
+    // 先 load，避免在未初始化的情况下 save 把 root / dirs 覆盖成默认值
+    config::load();
+    config::set_batch(batch.trim().to_string());
+    config::save().map_err(|e| format!("保存配置失败：{e}"))
+}
+
 /// 顶部根目录状态：界面只负责显示，判断逻辑放在这里，和 CLI 用同一套目录配置。
 #[derive(Serialize)]
 pub struct RootStatus {
