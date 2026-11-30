@@ -182,6 +182,52 @@ fn dir_view(dir: &Path) -> DirView {
     }
 }
 
+/// 顶部根目录状态：界面只负责显示，判断逻辑放在这里，和 CLI 用同一套目录配置。
+#[derive(Serialize)]
+pub struct RootStatus {
+    /// empty / missing / not_dir / no_raw / ok
+    pub state: String,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn root_status(root: String) -> RootStatus {
+    let raw = root.trim();
+    if raw.is_empty() {
+        return RootStatus {
+            state: "empty".into(),
+            message: String::new(),
+        };
+    }
+    let p = PathBuf::from(raw);
+    if !p.exists() {
+        return RootStatus {
+            state: "missing".into(),
+            message: "目录不存在（盘没挂载，或路径打错了）".into(),
+        };
+    }
+    if !p.is_dir() {
+        return RootStatus {
+            state: "not_dir".into(),
+            message: "这个路径是文件，不是目录".into(),
+        };
+    }
+    let d = naming::dirs(&p);
+    if !d.raw.is_dir() {
+        return RootStatus {
+            state: "no_raw".into(),
+            message: format!(
+                "根目录可用，但还没有 {}（第一次用可以先建批次）",
+                config::dir_name("raw")
+            ),
+        };
+    }
+    RootStatus {
+        state: "ok".into(),
+        message: "根目录可用".into(),
+    }
+}
+
 /// 「看板」页签：单批次的流水线统计。字段和 status 命令同源。
 #[derive(Serialize)]
 pub struct BatchStatus {

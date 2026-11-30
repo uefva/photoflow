@@ -26,18 +26,34 @@
       <button id="batch-menu" class="combo-btn" type="button" title="选择已有批次" aria-label="选择已有批次">▾</button>
       <div class="combo-list" id="batch-menu-list" hidden></div>
     </div>
-    <button id="refresh-batches" class="small">刷新</button>
+    <span id="batch-state" class="state-chip" hidden></span>
+    <div class="new-anchor">
+      <button id="new-batch-open" class="small" type="button">新建…</button>
+      <div id="new-pop" class="popover" hidden>
+        <div class="popover-head">
+          <b id="new-pop-title">建一个批次</b>
+          <button id="new-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+        </div>
+        <p class="desc" id="new-pop-note">批次名用上方「当前批次」，格式 YYYY-MM-DD-地点。这里按这个名字一次建好 RAW、原图、成品、归档四个同名目录。</p>
+        <div class="readout"><span class="key">将创建的批次</span><span id="new-batch" class="val">（还没填）</span></div>
+        <pre class="console" id="out-new">先点「预演」看清单，确认无误后再点「执行」。</pre>
+        <div class="actions">
+          <button class="secondary" data-preview="new">预演</button>
+          <button class="primary" data-apply="new" disabled>执行</button>
+        </div>
+        <div class="bar"><div class="fill" id="bar-new"></div></div>
+      </div>
+    </div>
   </div>
 </header>
 
 <nav class="tabs" id="tabs">
   <button class="tab active" data-tab="status">看板</button>
-  <button class="tab" data-tab="new">建批次</button>
   <button class="tab" data-tab="ingest">从卡分发</button>
   <button class="tab" data-tab="archive">归档</button>
   <button class="tab" data-tab="preview">批次预览</button>
   <button class="tab" data-tab="doctor">体检</button>
-  <button class="tab" data-tab="settings">设置</button>
+  <button class="tab tab-right" data-tab="settings">设置</button>
 </nav>
 
 <main>
@@ -48,7 +64,6 @@
     <div class="readout">
       <span class="key">当前批次</span>
       <span id="status-batch" class="val">（还没填）</span>
-      <button id="status-refresh" class="small">刷新</button>
     </div>
     <div class="status-grid">
       <div class="stat">
@@ -83,20 +98,6 @@
       </div>
     </div>
     <div class="status-note" id="status-note">填好照片库根目录和批次后会自动读。</div>
-  </section>
-
-  <!-- 建批次 -->
-  <section class="panel" id="panel-new">
-    <h2>建一个批次</h2>
-    <p class="desc">批次名在上方「当前批次」里填，格式 YYYY-MM-DD-地点。这里只负责按这个名字一次建好
-      RAW、原图、成品、归档四个同名目录。</p>
-    <div class="readout"><span class="key">将创建的批次</span><span id="new-batch" class="val">（还没填）</span></div>
-    <pre class="console" id="out-new">先点「预演」看清单，确认无误后再点「执行」。</pre>
-    <div class="actions">
-      <button class="secondary" data-preview="new">预演</button>
-      <button class="primary" data-apply="new" disabled>执行</button>
-    </div>
-    <div class="bar"><div class="fill" id="bar-new"></div></div>
   </section>
 
   <!-- 从卡分发 -->
@@ -143,7 +144,7 @@
       <aside class="preview-side">
         <div class="preview-side-head">
           <span class="key">批次</span>
-          <button id="preview-refresh" class="small">刷新</button>
+          <span class="auto-hint">自动更新</span>
         </div>
         <div class="preview-batches" id="preview-batches"></div>
       </aside>

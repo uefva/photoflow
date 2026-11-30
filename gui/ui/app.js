@@ -193,6 +193,7 @@ async function start(name, apply) {
       );
     }
     refreshStatus();
+    if (name === "new") refreshBatches();
   } catch (e) {
     appendLine(name, "启动失败：" + e);
     status("结束");
@@ -235,9 +236,9 @@ function renderBatchMenu() {
     b.title = n;
     b.addEventListener("click", () => {
       $("batch").value = n;
-      closeBatchMenu();
-      onInputsChanged();
-      scheduleStatus();
+      // 走一遍真正的 input 事件：输入框上的所有联动（状态标签、看板、按钮样式）
+      // 都会照常触发。只改 value 不派发事件，下拉选完这些都不会刷新。
+      $("batch").dispatchEvent(new Event("input", { bubbles: true }));
     });
     box.appendChild(b);
   }
@@ -246,6 +247,8 @@ function renderBatchMenu() {
 function openBatchMenu() {
   renderBatchMenu();
   $("batch-menu-list").hidden = false;
+  // 打开时顺带重读一次：别让刚建好/刚导入的批次因为缓存而看不到
+  refreshBatches();
 }
 
 function closeBatchMenu() {
@@ -257,6 +260,7 @@ async function refreshBatches() {
   if (!root) {
     batchNames = [];
     renderPreviewBatches([]);
+    updateBatchState();
     if (!$("batch-menu-list").hidden) renderBatchMenu();
     return;
   }
@@ -264,11 +268,13 @@ async function refreshBatches() {
     const names = await invoke("list_batches", { root });
     batchNames = names;
     renderPreviewBatches(names);
+    updateBatchState();
     if (!$("batch-menu-list").hidden) renderBatchMenu();
   } catch (e) {
     status("读批次失败：" + e);
     batchNames = [];
     renderPreviewBatches([]);
+    updateBatchState();
     if (!$("batch-menu-list").hidden) renderBatchMenu();
   }
 }
@@ -281,14 +287,67 @@ function updateRootHint() {
     el.className = "hint";
     return;
   }
-  el.textContent = "（点「刷新」确认路径可用）";
+  el.textContent = " · 检查中…";
   el.className = "hint";
+}
+
+/// 顶部实时显示根目录是否可用：不存在 / 不是目录 / 缺 RAW / 可用。
+async function refreshRootStatus() {
+  const root = $("root").value.trim();
+  const el = $("root-hint");
+  if (!root) {
+    el.textContent = "";
+    el.className = "hint";
+    return;
+  }
+  try {
+    const s = await invoke("root_status", { root });
+    el.textContent = s.message ? " · " + s.message : "";
+    el.className =
+      "hint " +
+      (s.state === "ok" ? "ok" : s.state === "no_raw" ? "warn" : s.state === "empty" ? "" : "err");
+  } catch (e) {
+    el.textContent = " · 检查失败：" + e;
+    el.className = "hint err";
+  }
+}
+
+/// 当前批次是否存在，决定「新建…」按钮和标签的样式。
+function updateBatchState() {
+  const name = $("batch").value.trim();
+  const chip = $("batch-state");
+  const btn = $("new-batch-open");
+  if (!name) {
+    chip.hidden = true;
+    btn.classList.remove("needs-create");
+    $("new-pop-title").textContent = "建一个批次";
+    $("new-pop-note").textContent =
+      "批次名用上方「当前批次」，格式 YYYY-MM-DD-地点。这里按这个名字一次建好 RAW、原图、成品、归档四个同名目录。";
+    return;
+  }
+  const exists = batchNames.includes(name);
+  chip.hidden = false;
+  chip.textContent = exists ? "已存在" : "未创建";
+  chip.className = "state-chip " + (exists ? "ok" : "warn");
+  btn.classList.toggle("needs-create", !exists);
+  $("new-pop-title").textContent = exists ? "批次已存在" : "新建批次";
+  $("new-pop-note").textContent = exists
+    ? "这个批次的目录已经存在；执行只会补齐缺失的目录，不会覆盖或移动任何文件。"
+    : "这个批次还没有目录，预演后执行即可建齐 RAW、原图、成品、归档四个目录。";
+}
+
+function openNewPop() {
+  updateBatchState();
+  $("new-pop").hidden = false;
+}
+
+function closeNewPop() {
+  $("new-pop").hidden = true;
 }
 
 function onInputsChanged() {
   invalidateAll();
   updateBatchLabels();
-  updateRootHint();
 }
 
 function updateBatchLabels() {
@@ -317,6 +376,8 @@ async function saveSettings() {
     status("目录设置已保存");
     invalidateAll();
     refreshBatches();
+    refreshRootStatus();
+    refreshStatus();
   } catch (e) {
     settingsHint(String(e), "err");
   }
@@ -343,7 +404,7 @@ async function openConfigDir() {
 
 // ---------------------------------------------------------------- 批次预览
 
-const PREVIEW = { batch: "", view: null, filter: "all" };
+const PREVIEW = { batch: "", view: null, filter: "all", loading: false };
 
 const PREVIEW_DIRS = [
   { key: "raw", label: "RAW 目录", short: "RAW" },
@@ -376,6 +437,7 @@ function dirOfPath(p) {
 
 function renderPreviewBatches(names) {
   const box = $("preview-batches");
+  const scrollTop = box.scrollTop;
   box.innerHTML = "";
   if (!names.length) {
     const d = document.createElement("div");
@@ -393,6 +455,7 @@ function renderPreviewBatches(names) {
     b.addEventListener("click", () => loadPreview(n));
     box.appendChild(b);
   }
+  box.scrollTop = scrollTop;
 }
 
 function clearPreview() {
@@ -409,31 +472,42 @@ function clearPreview() {
   list.appendChild(d);
 }
 
-async function loadPreview(name) {
+async function loadPreview(name, quiet = false) {
   const root = $("root").value.trim();
   if (!root) {
-    status("先填照片库根目录");
+    if (!quiet) status("先填照片库根目录");
     return;
   }
+  // 自动刷新时不和正在进行的读取抢；手动选择永远以最后一次为准
+  if (quiet && PREVIEW.loading) return;
+  PREVIEW.loading = true;
   PREVIEW.batch = name;
-  document
-    .querySelectorAll(".preview-batch")
-    .forEach((b) => b.classList.toggle("active", b.textContent === name));
-  $("preview-title").textContent = name + " · 读取中…";
+  if (!quiet) {
+    document
+      .querySelectorAll(".preview-batch")
+      .forEach((b) => b.classList.toggle("active", b.textContent === name));
+    $("preview-title").textContent = name + " · 读取中…";
+  }
   try {
-    PREVIEW.view = await invoke("list_batch", { root, batch: name });
-    PREVIEW.filter = "all";
+    const view = await invoke("list_batch", { root, batch: name });
+    if (PREVIEW.batch !== name) return;
+    PREVIEW.view = view;
+    if (!quiet) PREVIEW.filter = "all";
     renderPreview();
   } catch (e) {
-    PREVIEW.view = null;
-    $("preview-title").textContent = name;
-    $("preview-filter").innerHTML = "";
-    const list = $("preview-list");
-    list.innerHTML = "";
-    const d = document.createElement("div");
-    d.className = "preview-empty";
-    d.textContent = "读取失败：" + e;
-    list.appendChild(d);
+    if (!quiet) {
+      PREVIEW.view = null;
+      $("preview-title").textContent = name;
+      $("preview-filter").innerHTML = "";
+      const list = $("preview-list");
+      list.innerHTML = "";
+      const d = document.createElement("div");
+      d.className = "preview-empty";
+      d.textContent = "读取失败：" + e;
+      list.appendChild(d);
+    }
+  } finally {
+    PREVIEW.loading = false;
   }
 }
 
@@ -469,6 +543,7 @@ function renderPreview() {
   const v = PREVIEW.view;
   const chips = $("preview-filter");
   const list = $("preview-list");
+  const scrollTop = list.scrollTop;
   chips.innerHTML = "";
   list.innerHTML = "";
   if (!v) return;
@@ -526,6 +601,7 @@ function renderPreview() {
       list.appendChild(more);
     }
   }
+  list.scrollTop = scrollTop;
 }
 
 // ---------------------------------------------------------------- 批次看板
@@ -594,6 +670,24 @@ function scheduleStatus() {
   statusTimer = setTimeout(refreshStatus, 400);
 }
 
+function activeTab() {
+  const t = document.querySelector(".tab.active");
+  return t ? t.dataset.tab : "";
+}
+
+/// 自动检测：批次列表/当前看板/正在看的预览，都定期重读一次。
+async function autoRefresh() {
+  // 命令正在跑的时候别去抢磁盘；跑完会由完成回调刷新
+  if (document.hidden || busy) return;
+  await refreshBatches();
+  const tab = activeTab();
+  if (tab === "status") {
+    await refreshStatus();
+  } else if (tab === "preview" && PREVIEW.batch) {
+    await loadPreview(PREVIEW.batch, true);
+  }
+}
+
 // ---------------------------------------------------------------- 启动
 
 async function boot() {
@@ -618,6 +712,12 @@ async function boot() {
       document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
       tab.classList.add("active");
       $("panel-" + tab.dataset.tab).classList.add("active");
+      const name = tab.dataset.tab;
+      if (name === "status") refreshStatus();
+      if (name === "preview") {
+        refreshBatches();
+        if (PREVIEW.batch) loadPreview(PREVIEW.batch, true);
+      }
     });
   });
 
@@ -632,21 +732,36 @@ async function boot() {
   // 顶部输入
   $("root").addEventListener("input", () => {
     onInputsChanged();
+    updateRootHint();
     clearPreview();
     closeBatchMenu();
     scheduleStatus();
     clearTimeout(batchTimer);
-    batchTimer = setTimeout(refreshBatches, 500);
+    batchTimer = setTimeout(() => {
+      refreshBatches();
+      refreshRootStatus();
+    }, 500);
   });
   $("batch").addEventListener("input", () => {
     closeBatchMenu();
     onInputsChanged();
+    updateBatchState();
     scheduleStatus();
   });
   $("src").addEventListener("input", onInputsChanged);
   $("dedupe").addEventListener("change", onInputsChanged);
   $("verify").addEventListener("change", onInputsChanged);
-  $("refresh-batches").addEventListener("click", refreshBatches);
+  $("new-batch-open").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if ($("new-pop").hidden) openNewPop();
+    else closeNewPop();
+  });
+  $("new-close").addEventListener("click", closeNewPop);
+  $("new-pop").addEventListener("click", (ev) => ev.stopPropagation());
+  document.addEventListener("click", closeNewPop);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeNewPop();
+  });
   $("batch-menu").addEventListener("click", (ev) => {
     ev.stopPropagation();
     if ($("batch-menu-list").hidden) openBatchMenu();
@@ -654,11 +769,15 @@ async function boot() {
   });
   $("batch-menu-list").addEventListener("click", (ev) => ev.stopPropagation());
   document.addEventListener("click", closeBatchMenu);
+  // 程序自动检测：窗口回到前台、以及每 15 秒检查一次；隐藏时不跑
+  window.addEventListener("focus", autoRefresh);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) autoRefresh();
+  });
+  setInterval(autoRefresh, 15000);
   document.addEventListener("keydown", (ev) => {
     if (ev.key === "Escape") closeBatchMenu();
   });
-  $("preview-refresh").addEventListener("click", refreshBatches);
-  $("status-refresh").addEventListener("click", refreshStatus);
 
   // 浏览 / 打开
   $("pick-root").addEventListener("click", async () => {
@@ -667,6 +786,7 @@ async function boot() {
       $("root").value = p;
       onInputsChanged();
       refreshBatches();
+      refreshRootStatus();
     }
   });
   $("open-root").addEventListener("click", async () => {
@@ -712,6 +832,7 @@ async function boot() {
   updateBatchLabels();
   updateRootHint();
   await refreshBatches();
+  await refreshRootStatus();
   const b0 = $("batch").value.trim();
   if (b0 && $("root").value.trim()) {
     await loadPreview(b0);
