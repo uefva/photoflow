@@ -11,5 +11,6 @@ pub mod newcmd;
 pub mod plan;
 pub mod progress;
 pub mod sha256;
+pub mod status;
 pub mod timefmt;
 pub mod ui;

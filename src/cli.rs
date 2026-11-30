@@ -1,4 +1,4 @@
-//! 命令行逻辑：参数解析、根目录解析、四个子命令的分发。
+//! 命令行逻辑：参数解析、根目录解析、各个子命令的分发。
 //!
 //! 放在库里而不是二进制里，是因为图形界面也要用它——Tauri 那侧用一个隐藏的
 //! `__cli` 模式直接调用 `cli::run()`，保证「界面和命令行永远走同一套逻辑」，
@@ -8,7 +8,7 @@
 
 use std::path::PathBuf;
 
-use crate::{archive, config, doctor, ingest, newcmd, progress, ui};
+use crate::{archive, config, doctor, ingest, newcmd, progress, status, ui};
 
 const DEFAULT_ROOT: &str = r"E:\TMP\outputs";
 
@@ -30,6 +30,7 @@ fn usage() -> String {
          photoflow new     <批次> [--apply] [--force]\n  \
          photoflow ingest  <源目录> <批次> [--apply] [--dedupe] [--verify]\n  \
          photoflow archive <批次> [--apply]\n  \
+         photoflow status  [<批次>]\n  \
          photoflow doctor\n\
          \n\
          通用参数：\n  \
@@ -192,6 +193,14 @@ pub fn run(argv: Vec<String>) -> i32 {
             [batch] => archive::run(&root, batch, args.apply, args.expect_plan.as_deref()),
             _ => Err(Failure::Fatal(format!(
                 "用法：photoflow archive <批次> [--apply]\n\n{}",
+                usage()
+            ))),
+        },
+        "status" => match args.positional.as_slice() {
+            [] => status::run(&root, None).map_err(Failure::Fatal),
+            [batch] => status::run(&root, Some(batch)).map_err(Failure::Fatal),
+            _ => Err(Failure::Fatal(format!(
+                "用法：photoflow status [<批次>]\n\n{}",
                 usage()
             ))),
         },

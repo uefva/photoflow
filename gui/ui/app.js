@@ -192,6 +192,7 @@ async function start(name, apply) {
             : `结束，退出码 ${res.code}`
       );
     }
+    refreshStatus();
   } catch (e) {
     appendLine(name, "启动失败：" + e);
     status("结束");
@@ -213,22 +214,62 @@ async function start(name, apply) {
 
 let batchTimer = null;
 
+let batchNames = [];
+
+/// 当前批次的下拉菜单：列出全部批次，不受输入框里已有内容影响。
+function renderBatchMenu() {
+  const box = $("batch-menu-list");
+  box.innerHTML = "";
+  if (!batchNames.length) {
+    const d = document.createElement("div");
+    d.className = "combo-empty";
+    d.textContent = $("root").value.trim() ? "（没有批次）" : "（先填照片库根目录）";
+    box.appendChild(d);
+    return;
+  }
+  for (const n of batchNames) {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "combo-item";
+    b.textContent = n;
+    b.title = n;
+    b.addEventListener("click", () => {
+      $("batch").value = n;
+      closeBatchMenu();
+      onInputsChanged();
+      scheduleStatus();
+    });
+    box.appendChild(b);
+  }
+}
+
+function openBatchMenu() {
+  renderBatchMenu();
+  $("batch-menu-list").hidden = false;
+}
+
+function closeBatchMenu() {
+  $("batch-menu-list").hidden = true;
+}
+
 async function refreshBatches() {
   const root = $("root").value.trim();
   if (!root) {
-    $("batch-list").innerHTML = "";
+    batchNames = [];
     renderPreviewBatches([]);
+    if (!$("batch-menu-list").hidden) renderBatchMenu();
     return;
   }
   try {
     const names = await invoke("list_batches", { root });
-    $("batch-list").innerHTML = names
-      .map((n) => `<option value="${n.replace(/"/g, "&quot;")}"></option>`)
-      .join("");
+    batchNames = names;
     renderPreviewBatches(names);
+    if (!$("batch-menu-list").hidden) renderBatchMenu();
   } catch (e) {
     status("读批次失败：" + e);
+    batchNames = [];
     renderPreviewBatches([]);
+    if (!$("batch-menu-list").hidden) renderBatchMenu();
   }
 }
 
@@ -487,6 +528,72 @@ function renderPreview() {
   }
 }
 
+// ---------------------------------------------------------------- 批次看板
+
+let statusTimer = null;
+
+function setStat(key, n, bytes) {
+  $("stat-" + key).textContent = n;
+  if (bytes !== undefined) {
+    const sub = $("stat-" + key + "-sub");
+    if (sub) sub.textContent = fmtSize(bytes);
+  }
+}
+
+function resetStatus() {
+  for (const k of ["jpg", "ed", "arc", "pending", "raw", "vid"]) {
+    $("stat-" + k).textContent = "—";
+  }
+  for (const k of ["jpg", "ed", "arc", "raw"]) {
+    $("stat-" + k + "-sub").textContent = "";
+  }
+  $("stat-pending-card").classList.remove("warn");
+}
+
+async function refreshStatus() {
+  const root = $("root").value.trim();
+  const batch = $("batch").value.trim();
+  $("status-batch").textContent = batch || "（还没填）";
+  if (!root || !batch) {
+    resetStatus();
+    $("status-note").textContent = "先在上方填照片库根目录和批次。";
+    return;
+  }
+  try {
+    const s = await invoke("batch_status", { root, batch });
+    setStat("jpg", s.jpg, s.jpg_bytes);
+    setStat("ed", s.ed, s.ed_bytes);
+    setStat("arc", s.arc, s.arc_bytes);
+    setStat("pending", s.pending);
+    setStat("raw", s.raw, s.raw_bytes);
+    setStat("vid", s.vid);
+    $("stat-pending-card").classList.toggle("warn", s.pending > 0);
+
+    const parts = [];
+    if (s.jpg === 0 && s.raw === 0 && s.ed === 0 && s.arc === 0) {
+      parts.push("这个批次还没有文件。下一步：到「从卡分发」把卡里的照片导进来。");
+    } else if (s.ed === 0) {
+      parts.push("下一步：选片修图，导出成品（文件名加 -ed）到成品目录，然后到「归档」页签。");
+    } else if (s.pending > 0) {
+      parts.push(`下一步：到「归档」页签归档，还有 ${s.pending} 张已修未归档。`);
+    } else {
+      parts.push("已修照片的原图都已归档。");
+    }
+    if (s.unedited > 0) parts.push(`原图目录还有 ${s.unedited} 张未修，继续在相册里可见。`);
+    if (s.jpg === 0 && s.raw > 0) parts.push("只有 RAW、没有原图：相册时间线看的是原图目录。");
+    if (s.ed_other > 0) parts.push(`成品目录另有 ${s.ed_other} 个认不出的文件，见「体检」。`);
+    $("status-note").textContent = parts.join(" ");
+  } catch (e) {
+    resetStatus();
+    $("status-note").textContent = "读取失败：" + e;
+  }
+}
+
+function scheduleStatus() {
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(refreshStatus, 400);
+}
+
 // ---------------------------------------------------------------- 启动
 
 async function boot() {
@@ -495,11 +602,13 @@ async function boot() {
     if (activeRun) appendLine(activeRun, ev.payload);
   });
   await listen("pf-progress", (ev) => {
-    const { done, total, label } = ev.payload;
+    const { done, total, label, unit } = ev.payload;
     if (!activeRun) return;
     const pct = total > 0 ? (done / total) * 100 : 0;
     setBar(activeRun, pct);
-    status(`${label} ${done}/${total}（${Math.round(pct)}%）`);
+    const amount =
+      unit === "B" ? `${fmtSize(done)} / ${fmtSize(total)}` : `${done}/${total}`;
+    status(`${label} ${amount}（${Math.round(pct)}%）`);
   });
 
   // 页签切换
@@ -524,15 +633,32 @@ async function boot() {
   $("root").addEventListener("input", () => {
     onInputsChanged();
     clearPreview();
+    closeBatchMenu();
+    scheduleStatus();
     clearTimeout(batchTimer);
     batchTimer = setTimeout(refreshBatches, 500);
   });
-  $("batch").addEventListener("input", onInputsChanged);
+  $("batch").addEventListener("input", () => {
+    closeBatchMenu();
+    onInputsChanged();
+    scheduleStatus();
+  });
   $("src").addEventListener("input", onInputsChanged);
   $("dedupe").addEventListener("change", onInputsChanged);
   $("verify").addEventListener("change", onInputsChanged);
   $("refresh-batches").addEventListener("click", refreshBatches);
+  $("batch-menu").addEventListener("click", (ev) => {
+    ev.stopPropagation();
+    if ($("batch-menu-list").hidden) openBatchMenu();
+    else closeBatchMenu();
+  });
+  $("batch-menu-list").addEventListener("click", (ev) => ev.stopPropagation());
+  document.addEventListener("click", closeBatchMenu);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeBatchMenu();
+  });
   $("preview-refresh").addEventListener("click", refreshBatches);
+  $("status-refresh").addEventListener("click", refreshStatus);
 
   // 浏览 / 打开
   $("pick-root").addEventListener("click", async () => {
@@ -590,6 +716,7 @@ async function boot() {
   if (b0 && $("root").value.trim()) {
     await loadPreview(b0);
   }
+  await refreshStatus();
   status("就绪");
 }
 

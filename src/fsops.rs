@@ -15,7 +15,7 @@
 //! 每个文件都流式处理，不把整张照片读进内存（保住原版「峰值内存与文件大小无关」）。
 
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -91,6 +91,41 @@ fn drop_quietly(path: &Path) {
 /// 复制完成后把源文件的 mtime 设到临时文件上，落位后即为 `copy2` 的语义。
 pub fn copy_verified(src: &Path, dst: &Path, verify: bool) -> io::Result<()> {
     copy_verified_with(src, dst, verify, |s, t| fs::copy(s, t))
+}
+
+/// 与 `copy_verified` 相同，但每写一块就把「已写字节数」回调出去。
+/// 分发大视频时进度条要动，就得知道单个文件内部的进度，光按文件数报不行。
+pub fn copy_verified_reporting<F>(src: &Path, dst: &Path, verify: bool, report: F) -> io::Result<()>
+where
+    F: FnMut(u64),
+{
+    copy_verified_with(src, dst, verify, |s, t| copy_streaming(s, t, report))
+}
+
+/// 手动流式复制：1 MiB 一块，边写边回调。
+/// 缓冲放在堆上——栈上放 1 MiB 会在 Windows 主线程上直接溢出（踩过一次）。
+fn copy_streaming<F>(src: &Path, dst: &Path, mut report: F) -> io::Result<u64>
+where
+    F: FnMut(u64),
+{
+    let mut reader = File::open(src)?;
+    let mut writer = File::create(dst)?;
+    let mut buf = vec![0u8; 1024 * 1024];
+    let mut written = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+        written += n as u64;
+        report(written);
+    }
+    // 模仿 fs::copy：把源文件的权限位带过来；只读源后面会被 make_writable 放开
+    if let Ok(md) = fs::metadata(src) {
+        let _ = fs::set_permissions(dst, md.permissions());
+    }
+    Ok(written)
 }
 
 /// 与 `copy_verified` 相同，但可注入复制函数——测试用它模拟「写一半就断」

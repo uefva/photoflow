@@ -572,3 +572,94 @@ fn new_still_works_on_existing_root() {
         assert!(lib.root.join(dir).join(lib.batch()).is_dir(), "{dir}：{out}");
     }
 }
+
+#[test]
+fn status_shows_pipeline_and_next_step() {
+    let lib = Lib::new("status");
+    lib.write(DIR_RAW, "A.ARW", b"RAW");
+    lib.write(DIR_JPG, "A.JPG", b"PHOTO");
+    lib.write(DIR_JPG, "B.JPG", b"PHOTO2");
+    lib.write(DIR_ED, "A-ed.jpg", b"EDITED");
+
+    let (code, out) = lib.run(&["status", lib.batch()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("已导入（原图）"), "{out}");
+    assert!(out.contains("待归档"), "{out}");
+    assert!(out.contains("2 张") || out.contains("2  "), "原图应有 2 张：{out}");
+    assert!(out.contains("photoflow archive"), "应给出下一步：{out}");
+
+    // 无参数：所有批次的汇总表
+    let (code, all) = lib.run(&["status"]);
+    assert_eq!(code, 0, "{all}");
+    assert!(all.contains(lib.batch()), "{all}");
+    assert!(all.contains("待归档"), "{all}");
+}
+
+#[test]
+fn status_clears_pending_after_archive() {
+    let lib = Lib::new("status-arc");
+    lib.write(DIR_JPG, "A.JPG", b"PHOTO");
+    lib.write(DIR_ED, "A-ed.jpg", b"EDITED");
+    let (code, out) = lib.run(&["status", lib.batch()]);
+    assert!(out.contains("archive"), "{out}");
+
+    let (code, out) = lib.run(&["archive", lib.batch(), "--apply"]);
+    assert_eq!(code, 0, "{out}");
+    let (code, out) = lib.run(&["status", lib.batch()]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("下一步：photoflow archive"), "{out}");
+    assert!(out.contains("都已归档"), "{out}");
+}
+
+#[test]
+fn ingest_writes_log_with_src_and_result() {
+    let lib = Lib::new("ingest-log");
+    let card = lib.root.join("_card");
+    fs::create_dir_all(&card).unwrap();
+    let src = card.join("IMG_1.JPG");
+    fs::write(&src, b"PHOTO").unwrap();
+
+    let (code, out) = lib.run(&["ingest", card.to_str().unwrap(), lib.batch(), "--apply"]);
+    assert_eq!(code, 0, "{out}");
+
+    let log_dir = lib.root.join(DIR_ARC).join("_logs");
+    let log = fs::read_dir(&log_dir)
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("ingest-"))
+        .expect("应生成 ingest 日志");
+    let text = fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("复制"), "{text}");
+    assert!(text.contains("IMG_1.JPG"), "{text}");
+    assert!(text.contains(card.to_str().unwrap()), "日志要带源路径：{text}");
+
+    // 重跑：同样的文件应记成跳过
+    let (code, out) = lib.run(&["ingest", card.to_str().unwrap(), lib.batch(), "--apply"]);
+    assert_eq!(code, 0, "{out}");
+    let text = fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("跳过"), "重跑要记跳过：{text}");
+}
+
+#[test]
+fn ingest_progress_reports_bytes() {
+    let lib = Lib::new("bytes-progress");
+    let card = lib.root.join("_card");
+    fs::create_dir_all(&card).unwrap();
+    // 3 MiB：足以产生多次「文件内部」进度
+    fs::write(card.join("BIG.JPG"), vec![7u8; 3 * 1024 * 1024]).unwrap();
+
+    let (code, out) = lib.run(&[
+        "ingest",
+        card.to_str().unwrap(),
+        lib.batch(),
+        "--apply",
+        "--progress",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    let bytes_lines: Vec<&str> = out.lines().filter(|l| l.starts_with("@@PROGRESS@@") && l.ends_with("\tB")).collect();
+    assert!(bytes_lines.len() >= 2, "大文件内部要有多次字节进度：{out}");
+    assert!(
+        out.contains(&format!("@@PROGRESS@@\t{}\t{}\t复制\tB", 3 * 1024 * 1024, 3 * 1024 * 1024)),
+        "最后应到 100%：{out}"
+    );
+}

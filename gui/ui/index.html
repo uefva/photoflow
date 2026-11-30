@@ -21,14 +21,18 @@
   </div>
   <div class="field">
     <label for="batch">当前批次</label>
-    <input id="batch" type="text" spellcheck="false" list="batch-list" placeholder="YYYY-MM-DD-地点">
-    <datalist id="batch-list"></datalist>
+    <div class="combo">
+      <input id="batch" type="text" spellcheck="false" autocomplete="off" placeholder="YYYY-MM-DD-地点">
+      <button id="batch-menu" class="combo-btn" type="button" title="选择已有批次" aria-label="选择已有批次">▾</button>
+      <div class="combo-list" id="batch-menu-list" hidden></div>
+    </div>
     <button id="refresh-batches" class="small">刷新</button>
   </div>
 </header>
 
 <nav class="tabs" id="tabs">
-  <button class="tab active" data-tab="new">建批次</button>
+  <button class="tab active" data-tab="status">看板</button>
+  <button class="tab" data-tab="new">建批次</button>
   <button class="tab" data-tab="ingest">从卡分发</button>
   <button class="tab" data-tab="archive">归档</button>
   <button class="tab" data-tab="preview">批次预览</button>
@@ -37,8 +41,52 @@
 </nav>
 
 <main>
+  <!-- 批次看板 -->
+  <section class="panel active" id="panel-status">
+    <h2>批次看板</h2>
+    <p class="desc">只读，不改任何文件。所有数字都从目录内容推出来，这个批次走到哪一步一眼能看到。</p>
+    <div class="readout">
+      <span class="key">当前批次</span>
+      <span id="status-batch" class="val">（还没填）</span>
+      <button id="status-refresh" class="small">刷新</button>
+    </div>
+    <div class="status-grid">
+      <div class="stat">
+        <span class="stat-num" id="stat-jpg">—</span>
+        <span class="stat-label">已导入（原图）</span>
+        <span class="stat-sub" id="stat-jpg-sub"></span>
+      </div>
+      <div class="stat">
+        <span class="stat-num" id="stat-ed">—</span>
+        <span class="stat-label">已修（成品）</span>
+        <span class="stat-sub" id="stat-ed-sub"></span>
+      </div>
+      <div class="stat">
+        <span class="stat-num" id="stat-arc">—</span>
+        <span class="stat-label">已归档</span>
+        <span class="stat-sub" id="stat-arc-sub"></span>
+      </div>
+      <div class="stat" id="stat-pending-card">
+        <span class="stat-num" id="stat-pending">—</span>
+        <span class="stat-label">已修未归档</span>
+        <span class="stat-sub">原图还在原图目录里</span>
+      </div>
+      <div class="stat">
+        <span class="stat-num" id="stat-raw">—</span>
+        <span class="stat-label">RAW 底片</span>
+        <span class="stat-sub" id="stat-raw-sub"></span>
+      </div>
+      <div class="stat">
+        <span class="stat-num" id="stat-vid">—</span>
+        <span class="stat-label">视频</span>
+        <span class="stat-sub">不参与照片流程</span>
+      </div>
+    </div>
+    <div class="status-note" id="status-note">填好照片库根目录和批次后会自动读。</div>
+  </section>
+
   <!-- 建批次 -->
-  <section class="panel active" id="panel-new">
+  <section class="panel" id="panel-new">
     <h2>建一个批次</h2>
     <p class="desc">批次名在上方「当前批次」里填，格式 YYYY-MM-DD-地点。这里只负责按这个名字一次建好
       RAW、原图、成品、归档四个同名目录。</p>

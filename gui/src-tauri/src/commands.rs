@@ -182,6 +182,51 @@ fn dir_view(dir: &Path) -> DirView {
     }
 }
 
+/// 「看板」页签：单批次的流水线统计。字段和 status 命令同源。
+#[derive(Serialize)]
+pub struct BatchStatus {
+    pub batch: String,
+    pub raw: usize,
+    pub raw_bytes: u64,
+    pub jpg: usize,
+    pub jpg_bytes: u64,
+    pub ed: usize,
+    pub ed_bytes: u64,
+    pub ed_other: usize,
+    pub arc: usize,
+    pub arc_bytes: u64,
+    pub vid: usize,
+    pub pending: usize,
+    pub unedited: usize,
+}
+
+#[tauri::command]
+pub fn batch_status(root: String, batch: String) -> Result<BatchStatus, String> {
+    let root = PathBuf::from(root.trim());
+    if root.as_os_str().is_empty() {
+        return Err("还没设置照片库根目录".into());
+    }
+    if batch.trim().is_empty() {
+        return Err("还没填批次名".into());
+    }
+    let s = photoflow_rs::status::batch_stat(&root, batch.trim())?;
+    Ok(BatchStatus {
+        batch: s.batch,
+        raw: s.raw,
+        raw_bytes: s.raw_bytes,
+        jpg: s.jpg,
+        jpg_bytes: s.jpg_bytes,
+        ed: s.ed,
+        ed_bytes: s.ed_bytes,
+        ed_other: s.ed_other,
+        arc: s.arc,
+        arc_bytes: s.arc_bytes,
+        vid: s.vid,
+        pending: s.pending,
+        unedited: s.unedited,
+    })
+}
+
 /// 「批次预览」页签：列出一个批次四个目录里的文件。只读。
 #[tauri::command]
 pub fn list_batch(root: String, batch: String) -> Result<BatchView, String> {
@@ -233,6 +278,8 @@ struct ProgressEvent {
     done: u64,
     total: u64,
     label: String,
+    /// "个" 或 "B"：界面据此决定显示「37/120」还是「1.2GB/4.0GB」
+    unit: String,
 }
 
 /// 跑一次 CLI：把自己当成子进程启动（`__cli` 模式），逐行读输出。
@@ -297,6 +344,7 @@ fn run_blocking(app: AppHandle, exe: PathBuf, argv: Vec<String>) -> Result<RunRe
                             done,
                             total,
                             label: bits[2].to_string(),
+                            unit: bits.get(3).copied().unwrap_or("个").to_string(),
                         },
                     );
                 }

@@ -23,6 +23,7 @@ fn main() {
             commands::save_settings,
             commands::list_batches,
             commands::list_batch,
+            commands::batch_status,
             commands::run_command,
             commands::pick_directory,
             commands::open_path,

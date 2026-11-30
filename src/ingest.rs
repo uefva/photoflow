@@ -11,7 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::fsops::{copy_verified, same_content};
+use crate::fsops::{copy_verified_reporting, same_content};
 use crate::naming::{
     self, batch_dir, check_batch_name, ext_lower, human, is_jpg_ext, is_raw_ext, is_video_ext,
     name_raw,
@@ -30,7 +30,7 @@ struct IngestPlan {
     jpg: Vec<Placed>,
     vid: Vec<Placed>,
     other: Vec<PathBuf>,
-    skip: Vec<PathBuf>,
+    skip: Vec<(PathBuf, PathBuf)>,
     conflict: Vec<(PathBuf, PathBuf, String)>,
     dup_same: Vec<(PathBuf, PathBuf)>,
     dup_diff: Vec<(PathBuf, PathBuf)>,
@@ -186,7 +186,7 @@ fn run_inner(
 
         if dst.exists() {
             if same_content(f, &dst) {
-                p.skip.push(dst);
+                p.skip.push((f.clone(), dst));
                 continue;
             }
             if let Some(twin) = find_twin(dst_dir, f) {
@@ -391,15 +391,71 @@ fn run_inner(
         return Ok(0);
     }
 
+    // 导入日志：和归档日志放一处（归档目录下的 _logs），按月一个文件。
+    // 日志打不开只警告，不能反过来挡住照片导入。
+    let log_path = d
+        .logs
+        .join(format!("ingest-{}.tsv", crate::timefmt::current_month()));
+    let mut log: Option<std::fs::File> = match std::fs::create_dir_all(&d.logs).and_then(|_| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log_path)
+    }) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            println!(
+                "{}日志打不开，本次不记日志：{}（{e}）",
+                ui::C_WARN,
+                log_path.display()
+            );
+            None
+        }
+    };
+
+    use std::io::Write;
+    let stamp = crate::timefmt::current_datetime();
+    // 列：时间 / 批次 / 结果 / 源路径 / 目标路径 / 备注
+    let mut log_row = |result: &str, src: &Path, dst: &Path, note: &str| {
+        if let Some(f) = log.as_mut() {
+            let _ = writeln!(
+                f,
+                "{}\t{}\t{}\t{}\t{}\t{}",
+                stamp,
+                batch,
+                result,
+                src.display(),
+                dst.display(),
+                note
+            );
+        }
+    };
+
+    // 先把「不复制」的判定也记下来，重跑对账时才知道当时为什么跳过
+    for (src, dst) in &p.skip {
+        log_row("跳过", src, dst, "目标已有同内容");
+    }
+    for (src, dst) in &p.dup_same {
+        log_row("跳过", src, dst, "卡内同名同内容");
+    }
+    for (src, first) in &p.dup_diff {
+        log_row("冲突", src, first, "卡内同名不同内容，未复制");
+    }
+    for (src, dst, why) in &p.conflict {
+        log_row("冲突", src, dst, why);
+    }
+    for (src, dst, _) in &p.target_clash {
+        log_row("冲突", src, dst, "目标名冲突，未复制");
+    }
+
     let mut errors = 0usize;
     let mut raced = 0usize;
     let mut copied_raw = 0usize;
     let mut copied_jpg = 0usize;
     let mut copied_vid = 0usize;
-    let plan_total = p.raw.len() + p.jpg.len() + p.vid.len();
-    let mut done = 0usize;
+    let mut done_bytes = 0u64;
 
-    progress::progress(0, plan_total, "复制");
+    progress::progress_bytes(0, total_bytes, "复制");
     for (kind, label, dst_dir, list) in [
         ("raw", "RAW", &dst_raw, &p.raw),
         ("jpg", "JPG", &dst_jpg, &p.jpg),
@@ -408,7 +464,8 @@ fn run_inner(
         std::fs::create_dir_all(dst_dir)
             .map_err(|e| format!("建目录失败 {}：{e}", dst_dir.display()))?;
         for (i, placed) in list.iter().enumerate() {
-            done += 1;
+            let size = file_size(&placed.src);
+            let start = done_bytes;
             // 计划之后、落盘之前，目标位置被别的程序占了：报出来，绝不覆盖
             if placed.dst.exists() {
                 raced += 1;
@@ -417,11 +474,25 @@ fn run_inner(
                     ui::C_ERR,
                     name_raw(&placed.src)
                 );
-                progress::progress(done, plan_total, "复制");
+                log_row("跳过", &placed.src, &placed.dst, "执行期间目标被占用");
+                done_bytes += size;
+                progress::progress_bytes(done_bytes, total_bytes, "复制");
                 continue;
             }
-            match copy_verified(&placed.src, &placed.dst, verify) {
+            // 单个大文件（比如 4GB 视频）内部也要推进度，否则进度条一直停在 0%
+            let copied = copy_verified_reporting(&placed.src, &placed.dst, verify, |written| {
+                progress::progress_bytes(start + written, total_bytes, "复制");
+            });
+            match copied {
                 Ok(()) => {
+                    let renamed = name_raw(&placed.src).to_lowercase()
+                        != name_raw(&placed.dst).to_lowercase();
+                    log_row(
+                        if renamed { "改名" } else { "复制" },
+                        &placed.src,
+                        &placed.dst,
+                        label,
+                    );
                     match kind {
                         "raw" => copied_raw += 1,
                         "jpg" => copied_jpg += 1,
@@ -433,16 +504,24 @@ fn run_inner(
                 }
                 Err(e) => {
                     errors += 1;
+                    log_row("失败", &placed.src, &placed.dst, &e.to_string());
                     println!("{}{}: {}", ui::C_ERR, name_raw(&placed.src), e);
                 }
             }
-            progress::progress(done, plan_total, "复制");
+            done_bytes += size;
+            progress::progress_bytes(done_bytes, total_bytes, "复制");
         }
     }
 
+    if let Some(f) = log.as_mut() {
+        let _ = f.flush();
+    }
     println!(
         "\n完成：RAW {copied_raw} 个，JPG {copied_jpg} 个，视频 {copied_vid} 个，失败 {errors} 个。"
     );
+    if log.is_some() {
+        println!("日志：{}", log_path.display());
+    }
     if raced > 0 {
         println!("（另有 {raced} 个的目标位置在执行期间被别的程序占了，已跳过，未覆盖）");
     }

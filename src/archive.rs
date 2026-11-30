@@ -28,7 +28,7 @@ const IMAGE_EXT: &[&str] = &[
     "psb",
 ];
 
-fn is_image_ext(ext: &str) -> bool {
+pub(crate) fn is_image_ext(ext: &str) -> bool {
     IMAGE_EXT.contains(&ext)
 }
 
@@ -525,8 +525,16 @@ fn run_inner(
     let mut removed = 0usize;
     let mut archived = 0usize;
 
-    progress::progress(0, p.moved.len(), "归档");
-    for (i, m) in p.moved.iter().enumerate() {
+    let total_bytes: u64 = p
+        .moved
+        .iter()
+        .map(|m| std::fs::metadata(&m.orig).map(|md| md.len()).unwrap_or(0))
+        .sum();
+    let mut done_bytes = 0u64;
+
+    progress::progress_bytes(0, total_bytes, "归档");
+    for m in p.moved.iter() {
+        let size = std::fs::metadata(&m.orig).map(|md| md.len()).unwrap_or(0);
         if m.dest.exists() {
             // 规划后被别的进程抢先放了文件
             skipped += 1;
@@ -554,7 +562,8 @@ fn run_inner(
                 }
             }
         }
-        progress::progress(i + 1, p.moved.len(), "归档");
+        done_bytes += size;
+        progress::progress_bytes(done_bytes, total_bytes, "归档");
     }
 
     // 归档里已经有同内容的一份，原图目录这份是重复的。
