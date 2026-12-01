@@ -198,15 +198,27 @@ fn to_hex(bytes: &[u8]) -> String {
 const READ_BUF: usize = 64 * 1024;
 
 /// 一遍算 SHA-256，返回 32 字节摘要。
-pub fn hash_reader<R: std::io::Read>(mut r: R) -> std::io::Result<[u8; 32]> {
+pub fn hash_reader<R: std::io::Read>(r: R) -> std::io::Result<[u8; 32]> {
+    hash_reader_progress(r, |_| {})
+}
+
+/// 与 `hash_reader` 相同，但每读一块就把「已读字节数」回调出去。
+/// 体检比对几 GB 的视频时要用它显示百分比，否则进度条看着像卡死。
+pub fn hash_reader_progress<R: std::io::Read, F: FnMut(u64)>(
+    mut r: R,
+    mut report: F,
+) -> std::io::Result<[u8; 32]> {
     let mut h = Sha256::new();
     let mut buf = [0u8; READ_BUF];
+    let mut total = 0u64;
     loop {
         let n = r.read(&mut buf)?;
         if n == 0 {
             break;
         }
         h.update(&buf[..n]);
+        total += n as u64;
+        report(total);
     }
     Ok(h.finalize())
 }

@@ -202,7 +202,22 @@
 
 <footer class="status">
   <span id="status">就绪</span>
+  <button id="cancel-run" class="small danger" hidden>取消</button>
+  <button id="error-toggle" class="error-toggle" hidden>
+    问题 <span id="error-count">0</span>
+  </button>
 </footer>
+
+<aside id="error-panel" class="error-panel" hidden>
+  <div class="error-head">
+    <b>问题汇总</b>
+    <span class="error-actions">
+      <button id="error-clear" class="small">清空</button>
+      <button id="error-close" class="icon-btn" type="button" aria-label="关闭">×</button>
+    </span>
+  </div>
+  <div class="error-list" id="error-list"></div>
+</aside>
 
 <script src="app.js"></script>
 </body>

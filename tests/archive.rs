@@ -663,3 +663,34 @@ fn ingest_progress_reports_bytes() {
         "最后应到 100%：{out}"
     );
 }
+
+#[test]
+fn doctor_video_duplicates_follow_strict_switch() {
+    let lib = Lib::new("vid-shortcut");
+    let batch = lib.root.join(DIR_VID).join(lib.batch());
+    fs::create_dir_all(&batch).unwrap();
+    let a = batch.join("A.MP4");
+    let b = batch.join("B.MP4");
+    fs::write(&a, b"same-video-content").unwrap();
+    fs::write(&b, b"same-video-content").unwrap();
+    // 大小、首中尾指纹、mtime 全部一致：默认应走快速路径
+    let t = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(t);
+    for p in [&a, &b] {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        f.set_times(fs::FileTimes::new().set_modified(t)).unwrap();
+    }
+
+    let (code, out) = lib.run(&["doctor", "--progress"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("快速判定"), "默认应命中 mtime 快速路径：{out}");
+    assert!(out.contains("内容相同的重复文件"), "{out}");
+
+    let (code, out) = lib.run(&["doctor", "--progress", "--strict"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(!out.contains("快速判定"), "严格模式不能走快速路径：{out}");
+    assert!(out.contains("内容相同的重复文件"), "{out}");
+}

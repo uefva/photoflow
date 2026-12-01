@@ -19,6 +19,26 @@ use crate::naming::{
 };
 use crate::{progress, sha256, timefmt, ui};
 
+const TOTAL: usize = 100;
+
+/// 体检进度按 100 格走：每项检查占一段，标签写明当前在查什么。
+fn mark(done: usize, label: &str) {
+    progress::progress(done.min(TOTAL), TOTAL, &format!("体检 · {label}"));
+}
+
+/// 把「当前正在处理的文件」带到进度标签里；内部按时间限速。
+fn detail(done: usize, phase: &str, path: &std::path::Path) {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    progress::detail(
+        done.min(TOTAL) as u64,
+        TOTAL as u64,
+        &format!("体检 · {phase} · {name}"),
+    );
+}
+
 pub fn run(root: &Path) -> Result<(), String> {
     let d = naming::check_root(root)?;
     let mut issues = 0usize;
@@ -59,7 +79,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     );
 
     // 0. 顶层目录缺失
-    progress::progress(0, 10, "体检");
+    mark(0, "目录缺失");
     let gone: Vec<&str> = ["jpg", "ed", "arc"]
         .into_iter()
         .filter(|k| {
@@ -86,7 +106,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 1. 命名合规
-    progress::progress(1, 10, "体检");
+    mark(10, "命名合规");
     let bad_names: Vec<(String, String)> = all_names
         .iter()
         .filter_map(|n| check_batch_name(n).err().map(|hint| (n.clone(), hint)))
@@ -101,7 +121,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 2. 四处目录不齐
-    progress::progress(2, 10, "体检");
+    mark(20, "目录对齐");
     let mut disagree: Vec<(String, Vec<&str>, Vec<&str>)> = Vec::new();
     for n in &photo_names {
         let mut have: Vec<&str> = Vec::new();
@@ -143,7 +163,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 3. 成品目录根部散落的文件
-    progress::progress(3, 10, "体检");
+    mark(30, "成品散落");
     let mut stray: Vec<std::path::PathBuf> = Vec::new();
     if d.ed.is_dir() {
         if let Ok(rd) = std::fs::read_dir(&d.ed) {
@@ -159,6 +179,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     if !stray.is_empty() {
         println!("-- 成品目录根部散落的文件 --");
         for f in &stray {
+            detail(35, "成品散落", f);
             let md = std::fs::metadata(f).ok();
             let size = md.as_ref().map(|m| m.len()).unwrap_or(0);
             let day = md
@@ -178,7 +199,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 4. 原图目录里的空目录
-    progress::progress(4, 10, "体检");
+    mark(40, "空目录");
     let mut empty: Vec<std::path::PathBuf> = Vec::new();
     if d.jpg.is_dir() {
         if let Ok(rd) = std::fs::read_dir(&d.jpg) {
@@ -198,6 +219,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     if !empty.is_empty() {
         println!("-- 原图目录里的空目录（可删） --");
         for dir in &empty {
+            detail(45, "空目录", dir);
             println!("{}{}", ui::C_INFO, dir.display());
             issues += 1;
         }
@@ -205,10 +227,12 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 5. 已修但原图还没归档
-    progress::progress(5, 10, "体检");
+    mark(50, "检查未归档");
     let mut pending: Vec<(String, usize)> = Vec::new();
     let mut only_other: Vec<(String, usize)> = Vec::new();
-    for n in &sets["ed"] {
+    let ed_total = sets["ed"].len().max(1);
+    for (i, n) in sets["ed"].iter().enumerate() {
+        mark(50 + i * 9 / ed_total, "检查未归档");
         let ed_dir = d.ed.join(n);
         let jpg_dir = d.jpg.join(n);
         if !jpg_dir.is_dir() {
@@ -216,6 +240,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         }
         let mut index: HashMap<String, Vec<std::path::PathBuf>> = HashMap::new();
         for f in iter_files(&jpg_dir) {
+            detail(50 + i * 9 / ed_total, "检查未归档", &f);
             // 视频不是原图，不能算进「还有同名文件」里
             if naming::is_photo_ext(&ext_lower(&f)) {
                 index.entry(stem_lower(&f)).or_default().push(f);
@@ -223,6 +248,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         }
         let (mut cnt, mut other) = (0usize, 0usize);
         for f in iter_files(&ed_dir) {
+            detail(50 + i * 9 / ed_total, "核对成品", &f);
             let base = match strip_ed(&stem_raw(&f)) {
                 Some(b) => b,
                 None => continue,
@@ -276,10 +302,13 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 6. 成品目录里不带 -ed 的文件
-    progress::progress(6, 10, "体检");
+    mark(60, "成品后缀");
     let mut odd: Vec<std::path::PathBuf> = Vec::new();
-    for n in &sets["ed"] {
+    let ed_total6 = sets["ed"].len().max(1);
+    for (i, n) in sets["ed"].iter().enumerate() {
+        mark(60 + i * 9 / ed_total6, "成品后缀");
         for f in iter_files(&d.ed.join(n)) {
+            detail(60 + i * 9 / ed_total6, "成品后缀", &f);
             if strip_ed(&stem_raw(&f)).is_none() {
                 odd.push(f);
             }
@@ -295,7 +324,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     }
 
     // 7. 视频目录：批次对不对得上、有没有空目录
-    progress::progress(7, 10, "体检");
+    mark(70, "视频目录");
     let mut orphan_vid: Vec<&String> = Vec::new();
     let mut empty_vid: Vec<String> = Vec::new();
     for n in &vid_names {
@@ -325,7 +354,7 @@ pub fn run(root: &Path) -> Result<(), String> {
     // 8. 视频目录里内容相同的重复文件。
     // 先按大小分组，只有大小撞了才去算 SHA-256——视频动辄几个 GB，
     // 不能对每个文件都全量读一遍。
-    progress::progress(8, 10, "体检");
+    mark(80, "视频重复");
     let mut vid_files: Vec<std::path::PathBuf> = Vec::new();
     for n in &vid_names {
         for f in iter_files(&d.vid.join(n)) {
@@ -334,12 +363,27 @@ pub fn run(root: &Path) -> Result<(), String> {
             }
         }
     }
+    let vid_total = vid_files.len().max(1);
     let mut by_size: HashMap<u64, Vec<std::path::PathBuf>> = HashMap::new();
-    for f in vid_files {
+    for (i, f) in vid_files.into_iter().enumerate() {
+        mark(80 + i * 3 / vid_total, "视频重复");
+        detail(80 + i * 3 / vid_total, "视频重复", &f);
         let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
         by_size.entry(size).or_default().push(f);
     }
+    // 80..83 大小分组，83..86 首中尾指纹，86..90 全量比对
+    mark(83, "视频指纹");
+    let partial_total: usize = by_size
+        .values()
+        .filter(|v| v.len() >= 2)
+        .map(|v| v.len())
+        .sum::<usize>()
+        .max(1);
+    let mut partial_done = 0usize;
     let mut dup_groups: Vec<Vec<std::path::PathBuf>> = Vec::new();
+    let mut shortcut_groups = 0usize;
+    // 先收集所有需要全量比对的候选组，算出总字节数，才能把进度映射到 86..90
+    let mut hash_groups: Vec<Vec<std::path::PathBuf>> = Vec::new();
     for (_, files) in by_size {
         if files.len() < 2 {
             continue;
@@ -347,27 +391,93 @@ pub fn run(root: &Path) -> Result<(), String> {
         // 第二层：首/中/尾 64 KiB 快指纹，只读几百 KB 就能排除大部分候选
         let mut by_partial: HashMap<u64, Vec<std::path::PathBuf>> = HashMap::new();
         for f in files {
+            detail(83 + partial_done * 3 / partial_total, "视频指纹", &f);
+            partial_done += 1;
             if let Ok(h) = crate::fsops::partial_fingerprint(&f) {
                 by_partial.entry(h).or_default().push(f);
             }
         }
         for (_, cands) in by_partial {
-            if cands.len() < 2 {
-                continue;
+            if cands.len() >= 2 {
+                hash_groups.push(cands);
             }
-            // 最后一层才全量 SHA-256
-            let mut by_hash: HashMap<[u8; 32], Vec<std::path::PathBuf>> = HashMap::new();
-            for f in cands {
-                if let Ok(fh) = std::fs::File::open(&f) {
-                    if let Ok(h) = sha256::hash_reader(fh) {
-                        by_hash.entry(h).or_default().push(f);
+        }
+    }
+    mark(86, "比对视频");
+    let size_of = |f: &std::path::PathBuf| std::fs::metadata(f).map(|m| m.len()).unwrap_or(0);
+    let hash_total: u64 = hash_groups.iter().flatten().map(size_of).sum();
+    let mut hash_done = 0u64;
+    for cands in hash_groups {
+        let group_bytes: u64 = cands.iter().map(size_of).sum();
+        // 非严格模式下复用「大小 + mtime + 指纹」快速路径：这一组大小相同、
+        // 首中尾指纹相同、mtime 也完全一致，就按重复处理，不再全量读几 GB。
+        if crate::fsops::allow_mtime_shortcut() {
+            let mut same_mtime = true;
+            let mut first: Option<std::time::SystemTime> = None;
+            for f in &cands {
+                match std::fs::metadata(f).and_then(|m| m.modified()) {
+                    Ok(t) => match first {
+                        Some(prev) if prev != t => {
+                            same_mtime = false;
+                            break;
+                        }
+                        Some(_) => {}
+                        None => first = Some(t),
+                    },
+                    Err(_) => {
+                        same_mtime = false;
+                        break;
                     }
                 }
             }
-            for (_, group) in by_hash {
-                if group.len() > 1 {
-                    dup_groups.push(group);
+            if same_mtime && first.is_some() {
+                hash_done += group_bytes;
+                progress::detail(
+                    89,
+                    TOTAL as u64,
+                    &format!(
+                        "体检 · 比对视频 · {} 个（大小/指纹/mtime 一致，跳过全量）",
+                        cands.len()
+                    ),
+                );
+                dup_groups.push(cands);
+                shortcut_groups += 1;
+                continue;
+            }
+        }
+        // 严格模式（或 mtime 不一致）：最后一层全量 SHA-256
+        let mut by_hash: HashMap<[u8; 32], Vec<std::path::PathBuf>> = HashMap::new();
+        for f in cands {
+            let len = size_of(&f);
+            let base = hash_done;
+            let name = f
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if let Ok(fh) = std::fs::File::open(&f) {
+                let hashed = sha256::hash_reader_progress(fh, |written| {
+                    let pct = if len > 0 { written * 100 / len } else { 100 };
+                    let done_total = base + written;
+                    let step = if hash_total > 0 {
+                        86 + (done_total as u128 * 4 / hash_total as u128) as usize
+                    } else {
+                        89
+                    };
+                    progress::detail(
+                        step.min(90) as u64,
+                        TOTAL as u64,
+                        &format!("体检 · 比对视频 · {name} {pct}%"),
+                    );
+                });
+                if let Ok(h) = hashed {
+                    by_hash.entry(h).or_default().push(f);
                 }
+            }
+            hash_done += len;
+        }
+        for (_, group) in by_hash {
+            if group.len() > 1 {
+                dup_groups.push(group);
             }
         }
     }
@@ -384,11 +494,17 @@ pub fn run(root: &Path) -> Result<(), String> {
             println!("       …… 另有 {} 组", dup_groups.len() - 20);
         }
         issues += dup_groups.len();
+        if shortcut_groups > 0 {
+            println!(
+                "{}其中 {} 组按大小/指纹/mtime 快速判定，未全量读取（严格模式会全量复核）",
+                ui::C_INFO, shortcut_groups
+            );
+        }
         println!();
     }
 
     // 9. 照片目录里混入的视频：只报告，不参与照片流程（不计未修、不进归档匹配）
-    progress::progress(9, 10, "体检");
+    mark(90, "混入视频");
     let mut vids: Vec<std::path::PathBuf> = Vec::new();
     for folder in [&d.jpg, &d.ed] {
         if !folder.is_dir() {
@@ -396,6 +512,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         }
         for n in batch_name_list(folder) {
             for f in iter_files(&folder.join(&n)) {
+                detail(95, "混入视频", &f);
                 if naming::is_video_ext(&ext_lower(&f)) {
                     vids.push(f);
                 }
@@ -418,7 +535,7 @@ pub fn run(root: &Path) -> Result<(), String> {
         issues += 1;
     }
 
-    progress::progress(10, 10, "体检");
+    mark(100, "完成");
     if issues == 0 {
         println!("{}没发现问题。", ui::C_OK);
     } else {

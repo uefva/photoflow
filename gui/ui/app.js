@@ -109,6 +109,61 @@ function settingsHint(text, kind) {
   el.className = "hint-line" + (kind ? " " + kind : "");
 }
 
+// ---------------------------------------------------------------- 问题面板
+
+const problems = [];
+
+function isProblemLine(text) {
+  const t = text.trimStart();
+  return t.startsWith("ERR") || t.startsWith("WARN");
+}
+
+function addProblem(run, text, level) {
+  const msg = String(text).trim();
+  if (!msg) return;
+  const lvl = level || (msg.trimStart().startsWith("ERR") ? "err" : "warn");
+  problems.unshift({
+    time: new Date().toLocaleTimeString(),
+    run: run || "界面",
+    level: lvl,
+    text: msg,
+  });
+  if (problems.length > 200) problems.pop();
+  renderProblems();
+}
+
+function renderProblems() {
+  const btn = $("error-toggle");
+  const list = $("error-list");
+  $("error-count").textContent = problems.length;
+  btn.hidden = problems.length === 0;
+  list.innerHTML = "";
+  if (!problems.length) {
+    const d = document.createElement("div");
+    d.className = "error-empty";
+    d.textContent = "还没有记录到错误或警告。";
+    list.appendChild(d);
+    return;
+  }
+  for (const p of problems) {
+    const item = document.createElement("div");
+    item.className = "error-item";
+    const meta = document.createElement("div");
+    meta.className = "error-meta";
+    const tag = document.createElement("span");
+    tag.className = "error-tag " + p.level;
+    tag.textContent = p.level === "err" ? "ERR" : "WARN";
+    const who = document.createElement("span");
+    who.textContent = `${TITLE[p.run] || p.run} · ${p.time}`;
+    meta.append(tag, who);
+    const body = document.createElement("div");
+    body.className = "error-text";
+    body.textContent = p.text;
+    item.append(meta, body);
+    list.appendChild(item);
+  }
+}
+
 // ---------------------------------------------------------------- 跑命令
 
 async function start(name, apply) {
@@ -152,6 +207,8 @@ async function start(name, apply) {
   activeRun = name;
   setBar(name, 0);
   document.querySelectorAll("[data-preview], [data-apply]").forEach((b) => (b.disabled = true));
+  $("cancel-run").hidden = false;
+  $("cancel-run").disabled = false;
   status("运行中…");
 
   const req = {
@@ -164,6 +221,14 @@ async function start(name, apply) {
 
   try {
     const res = await invoke("run_command", { req });
+    if (res.cancelled) {
+      invalidate(name);
+      setBar(name, 0);
+      appendLine(name, "\n… 已取消。已完成的复制/移动不会回滚；未完成的临时文件会在下次重跑时清理。");
+      status("已取消");
+      refreshStatus();
+      return;
+    }
     if (!apply && name !== "doctor") {
       if (res.code === 0 && res.token) {
         previewed[name] = currentSig();
@@ -200,10 +265,12 @@ async function start(name, apply) {
     if (name === "new") refreshBatches();
   } catch (e) {
     appendLine(name, "启动失败：" + e);
+    addProblem(name, "启动失败：" + e, "err");
     status("结束");
   } finally {
     busy = false;
     activeRun = null;
+    $("cancel-run").hidden = true;
     document.querySelectorAll("[data-preview], [data-apply]").forEach((b) => {
       b.disabled = b.hasAttribute("data-apply");
     });
@@ -759,6 +826,7 @@ async function boot() {
   // 子进程输出 → 控制台
   await listen("pf-line", (ev) => {
     if (activeRun) appendLine(activeRun, ev.payload);
+    if (isProblemLine(ev.payload)) addProblem(activeRun || "输出", ev.payload);
   });
   await listen("pf-progress", (ev) => {
     const { done, total, label, unit } = ev.payload;
@@ -827,9 +895,32 @@ async function boot() {
   });
   $("new-close").addEventListener("click", closeNewPop);
   $("new-pop").addEventListener("click", (ev) => ev.stopPropagation());
+  $("cancel-run").addEventListener("click", async () => {
+    $("cancel-run").disabled = true;
+    status("正在取消…");
+    try {
+      const ok = await invoke("cancel_run");
+      if (!ok) status("没有正在运行的任务");
+    } catch (e) {
+      status("取消失败：" + e);
+    }
+  });
+  $("error-toggle").addEventListener("click", () => {
+    $("error-panel").hidden = !$("error-panel").hidden;
+  });
+  $("error-close").addEventListener("click", () => {
+    $("error-panel").hidden = true;
+  });
+  $("error-clear").addEventListener("click", () => {
+    problems.length = 0;
+    renderProblems();
+  });
   document.addEventListener("click", closeNewPop);
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") closeNewPop();
+    if (ev.key === "Escape") {
+      closeNewPop();
+      $("error-panel").hidden = true;
+    }
   });
   $("batch-menu").addEventListener("click", (ev) => {
     ev.stopPropagation();
@@ -917,6 +1008,7 @@ async function boot() {
     await loadPreview(b0);
   }
   await refreshStatus();
+  renderProblems();
   status(
     batchWarningActive
       ? "请从下拉重新选择批次（原保存值像两段拼接）"

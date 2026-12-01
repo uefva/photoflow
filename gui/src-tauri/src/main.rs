@@ -27,6 +27,7 @@ fn main() {
             commands::root_status,
             commands::set_batch,
             commands::run_command,
+            commands::cancel_run,
             commands::pick_directory,
             commands::open_path,
         ])

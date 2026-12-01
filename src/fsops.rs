@@ -95,7 +95,7 @@ fn same_inode(_a: &Path, _b: &Path) -> bool {
 
 /// 默认允许「大小 + mtime + 首中尾指纹」快速判同；设 `PHOTOFLOW_STRICT_HASH=1`
 /// 可强制每次都做全量 SHA-256。
-fn allow_mtime_shortcut() -> bool {
+pub(crate) fn allow_mtime_shortcut() -> bool {
     !matches!(
         std::env::var("PHOTOFLOW_STRICT_HASH").as_deref(),
         Ok("1") | Ok("true") | Ok("yes")

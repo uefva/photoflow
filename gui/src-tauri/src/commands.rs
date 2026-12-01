@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -331,6 +332,8 @@ pub struct RunResult {
     pub text: String,
     /// 预演产生的清单指纹（执行时为 None）
     pub token: Option<String>,
+    /// 是否被用户取消（此时 code 不可靠）
+    pub cancelled: bool,
 }
 
 #[derive(Serialize, Clone)]
@@ -340,6 +343,39 @@ struct ProgressEvent {
     label: String,
     /// "个" 或 "B"：界面据此决定显示「37/120」还是「1.2GB/4.0GB」
     unit: String,
+}
+
+/// 当前正在跑的子进程 PID（0 表示没有），以及「是否被用户取消」。
+static RUN_PID: AtomicU32 = AtomicU32::new(0);
+static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// 取消当前任务：Windows 用 taskkill 连子进程树一起结束，Unix 发 SIGTERM。
+/// 返回是否真的找到了正在跑的任务。
+#[tauri::command]
+pub fn cancel_run() -> bool {
+    let pid = RUN_PID.load(Ordering::Relaxed);
+    if pid == 0 {
+        return false;
+    }
+    CANCELLED.store(true, Ordering::Relaxed);
+    #[cfg(windows)]
+    {
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    true
 }
 
 /// 跑一次 CLI：把自己当成子进程启动（`__cli` 模式），逐行读输出。
@@ -366,6 +402,8 @@ pub async fn run_command(app: AppHandle, req: RunRequest) -> Result<RunResult, S
 }
 
 fn run_blocking(app: AppHandle, exe: PathBuf, argv: Vec<String>) -> Result<RunResult, String> {
+    CANCELLED.store(false, Ordering::Relaxed);
+    RUN_PID.store(0, Ordering::Relaxed);
     let mut child = Command::new(&exe)
         .args(&argv)
         .stdin(Stdio::null())
@@ -373,6 +411,7 @@ fn run_blocking(app: AppHandle, exe: PathBuf, argv: Vec<String>) -> Result<RunRe
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("启动失败：{e}"))?;
+    RUN_PID.store(child.id(), Ordering::Relaxed);
 
     // stderr 单独一个线程收：正常路径它基本是空的，只有 die 才会写，
     // 但不能不读——管道写满子进程会卡住。
@@ -423,6 +462,8 @@ fn run_blocking(app: AppHandle, exe: PathBuf, argv: Vec<String>) -> Result<RunRe
     }
 
     let status = child.wait().map_err(|e| format!("等待子进程失败：{e}"))?;
+    RUN_PID.store(0, Ordering::Relaxed);
+    let cancelled = CANCELLED.load(Ordering::Relaxed);
     let err = err_handle.join().unwrap_or_default();
     if !err.trim().is_empty() {
         let _ = app.emit("pf-line", err.clone());
@@ -436,6 +477,7 @@ fn run_blocking(app: AppHandle, exe: PathBuf, argv: Vec<String>) -> Result<RunRe
         code: status.code().unwrap_or(-1),
         text,
         token,
+        cancelled,
     })
 }
 
