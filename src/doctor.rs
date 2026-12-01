@@ -344,17 +344,30 @@ pub fn run(root: &Path) -> Result<(), String> {
         if files.len() < 2 {
             continue;
         }
-        let mut by_hash: HashMap<[u8; 32], Vec<std::path::PathBuf>> = HashMap::new();
+        // 第二层：首/中/尾 64 KiB 快指纹，只读几百 KB 就能排除大部分候选
+        let mut by_partial: HashMap<u64, Vec<std::path::PathBuf>> = HashMap::new();
         for f in files {
-            if let Ok(fh) = std::fs::File::open(&f) {
-                if let Ok(h) = sha256::hash_reader(fh) {
-                    by_hash.entry(h).or_default().push(f);
-                }
+            if let Ok(h) = crate::fsops::partial_fingerprint(&f) {
+                by_partial.entry(h).or_default().push(f);
             }
         }
-        for (_, group) in by_hash {
-            if group.len() > 1 {
-                dup_groups.push(group);
+        for (_, cands) in by_partial {
+            if cands.len() < 2 {
+                continue;
+            }
+            // 最后一层才全量 SHA-256
+            let mut by_hash: HashMap<[u8; 32], Vec<std::path::PathBuf>> = HashMap::new();
+            for f in cands {
+                if let Ok(fh) = std::fs::File::open(&f) {
+                    if let Ok(h) = sha256::hash_reader(fh) {
+                        by_hash.entry(h).or_default().push(f);
+                    }
+                }
+            }
+            for (_, group) in by_hash {
+                if group.len() > 1 {
+                    dup_groups.push(group);
+                }
             }
         }
     }

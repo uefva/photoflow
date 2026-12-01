@@ -15,7 +15,7 @@
 //! 每个文件都流式处理，不把整张照片读进内存（保住原版「峰值内存与文件大小无关」）。
 
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -30,20 +30,144 @@ pub enum MoveKind {
     Copy,
 }
 
-/// 两个文件是否真的同一份内容：先比大小，大小相同才读哈希。
-/// 只在「同名」候选上调用，所以哈希开销几乎不触发。
-/// 读取失败一律当「不同」——宁可报冲突也不静默丢片。
-pub fn same_content(a: &Path, b: &Path) -> bool {
+const PARTIAL_BYTES: u64 = 64 * 1024;
+/// 太小的文件直接全量哈希，省掉分层判断的固定开销。
+const SMALL_FILE: u64 = 256 * 1024;
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+fn fnv1a64(buf: &[u8], mut h: u64) -> u64 {
+    for &b in buf {
+        h ^= b as u64;
+        h = h.wrapping_mul(FNV_PRIME);
+    }
+    h
+}
+
+fn read_chunk(f: &mut File, offset: u64, buf: &mut [u8], h: &mut u64) -> io::Result<()> {
+    f.seek(SeekFrom::Start(offset))?;
+    let mut n = 0usize;
+    while n < buf.len() {
+        let r = f.read(&mut buf[n..])?;
+        if r == 0 {
+            break;
+        }
+        n += r;
+    }
+    *h = fnv1a64(&buf[..n], *h);
+    Ok(())
+}
+
+/// 首 / 中 / 尾各取最多 64 KiB 算一个 64 位快指纹。
+/// 只用于「预筛」：指纹不同 → 一定不同；指纹相同 → 还要继续判。
+pub fn partial_fingerprint(path: &Path) -> io::Result<u64> {
+    let mut f = File::open(path)?;
+    let len = f.metadata()?.len();
+    let mut buf = vec![0u8; PARTIAL_BYTES as usize];
+    let mut h = FNV_OFFSET;
+    read_chunk(&mut f, 0, &mut buf, &mut h)?;
+    if len > PARTIAL_BYTES {
+        read_chunk(&mut f, len - PARTIAL_BYTES, &mut buf, &mut h)?;
+    }
+    if len > PARTIAL_BYTES * 3 {
+        read_chunk(&mut f, len / 2 - PARTIAL_BYTES / 2, &mut buf, &mut h)?;
+    }
+    // 把长度也混进去，避免不同长度碰巧采样相同
+    h = fnv1a64(&len.to_le_bytes(), h);
+    Ok(h)
+}
+
+#[cfg(unix)]
+fn same_inode(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
     match (fs::metadata(a), fs::metadata(b)) {
-        (Ok(ma), Ok(mb)) => {
-            if ma.len() != mb.len() {
-                return false;
-            }
-            match (hash_file(a), hash_file(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev() && x.ino() == y.ino(),
+        _ => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_inode(_a: &Path, _b: &Path) -> bool {
+    // Windows 的卷序列号 / 文件索引在标准库里还是 unstable，
+    // 这里不做硬链接识别，退回后面的分层判断。
+    false
+}
+
+/// 默认允许「大小 + mtime + 首中尾指纹」快速判同；设 `PHOTOFLOW_STRICT_HASH=1`
+/// 可强制每次都做全量 SHA-256。
+fn allow_mtime_shortcut() -> bool {
+    !matches!(
+        std::env::var("PHOTOFLOW_STRICT_HASH").as_deref(),
+        Ok("1") | Ok("true") | Ok("yes")
+    )
+}
+
+fn same_mtime(a: &Path, b: &Path) -> bool {
+    match (
+        fs::metadata(a).and_then(|m| m.modified()),
+        fs::metadata(b).and_then(|m| m.modified()),
+    ) {
+        (Ok(x), Ok(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// 分层的「是不是同一份内容」：
+///   1. 大小不同 → 一定不同（零成本，挡掉绝大多数）；
+///   2. 同一 inode（Unix 硬链接）→ 同一份数据，不读；
+///   3. 小文件 → 直接全量 SHA-256；
+///   4. 首/中/尾指纹不同 → 一定不同（只读 192 KiB 以内）；
+///   5. 大小 + mtime 都相同 → 认定为同一张（快速路径，已被首尾指纹兜底）；
+///   6. 其余情况 → 全量 SHA-256 裁决。
+///
+/// mtime 单独不能当判据（相机连拍可能同秒同大小），所以它只在
+/// 首/中/尾指纹也一致时才放行。读取失败一律当「不同」。
+pub fn same_content(a: &Path, b: &Path) -> bool {
+    same_content_impl(a, b, allow_mtime_shortcut())
+}
+
+/// 强制走完最后一层全量 SHA-256（只跳过大小/inode/指纹这些不可能误判的层）。
+pub fn same_content_strict(a: &Path, b: &Path) -> bool {
+    same_content_impl(a, b, false)
+}
+
+fn same_content_impl(a: &Path, b: &Path, allow_mtime: bool) -> bool {
+    let (ma, mb) = match (fs::metadata(a), fs::metadata(b)) {
+        (Ok(x), Ok(y)) => (x, y),
+        _ => return false,
+    };
+    let size = ma.len();
+    if size != mb.len() {
+        return false;
+    }
+    if same_inode(a, b) {
+        return true;
+    }
+    if size <= SMALL_FILE {
+        return match (hash_file(a), hash_file(b)) {
+            (Ok(ha), Ok(hb)) => ha == hb,
+            _ => false,
+        };
+    }
+
+    let (pa, pb) = match (partial_fingerprint(a), partial_fingerprint(b)) {
+        (Ok(x), Ok(y)) => (x, y),
+        _ => {
+            // 指纹读不了就退回全量哈希，不因为预筛失败误判
+            return match (hash_file(a), hash_file(b)) {
                 (Ok(ha), Ok(hb)) => ha == hb,
                 _ => false,
-            }
+            };
         }
+    };
+    if pa != pb {
+        return false;
+    }
+    if allow_mtime && same_mtime(a, b) {
+        return true;
+    }
+    match (hash_file(a), hash_file(b)) {
+        (Ok(ha), Ok(hb)) => ha == hb,
         _ => false,
     }
 }
@@ -149,7 +273,8 @@ where
         if fs::metadata(&tmp)?.len() != fs::metadata(src)?.len() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "大小校验不一致"));
         }
-        if verify && !same_content(src, &tmp) {
+        // --verify 的语义就是「一定全量比哈希」，不能走 mtime 快速路径
+        if verify && !same_content_strict(src, &tmp) {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "哈希校验不一致"));
         }
         copy_times(src, &tmp)?;
@@ -422,6 +547,62 @@ mod tests {
         let r = copy_verified(&src, &dst, false);
         assert!(r.is_err(), "目标已存在时不能覆盖");
         assert_eq!(fs::read(&dst).unwrap(), b"keep");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn set_mtime(p: &Path, t: std::time::SystemTime) {
+        let f = fs::OpenOptions::new().write(true).open(p).unwrap();
+        let times = fs::FileTimes::new().set_modified(t);
+        f.set_times(times).unwrap();
+    }
+
+    #[test]
+    fn same_content_layers_catch_middle_bytes() {
+        let d = std::env::temp_dir().join(format!("pf-layer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.bin");
+        let b = d.join("b.bin");
+        let mut va = vec![b'A'; 1_000_000];
+        let mut vb = va.clone();
+        // 头、尾完全一样，只改中间；mtime 也设成一样，逼近最常见的误判组合
+        vb[500_000] = b'B';
+        mkfile(&a, &va);
+        mkfile(&b, &vb);
+        let t = std::time::SystemTime::now();
+        set_mtime(&a, t);
+        set_mtime(&b, t);
+        assert!(!same_content(&a, &b), "中间字节不同必须判为不同");
+
+        // 完全一样的拷贝（mtime 相同）应判为相同
+        let c = d.join("c.bin");
+        fs::copy(&a, &c).unwrap();
+        set_mtime(&c, t);
+        assert!(same_content(&a, &c));
+
+        // 小文件走全量哈希：同大小同 mtime、内容不同也必须判不同
+        let s1 = d.join("s1.bin");
+        let s2 = d.join("s2.bin");
+        mkfile(&s1, b"AAAA");
+        mkfile(&s2, b"BBBB");
+        set_mtime(&s1, t);
+        set_mtime(&s2, t);
+        assert!(!same_content(&s1, &s2));
+
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_content_recognizes_hardlink() {
+        let d = std::env::temp_dir().join(format!("pf-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let a = d.join("a.bin");
+        let b = d.join("b.bin");
+        mkfile(&a, &vec![b'Z'; 300_000]);
+        fs::hard_link(&a, &b).unwrap();
+        assert!(same_content(&a, &b), "同一 inode 应直接判为同一份");
         let _ = fs::remove_dir_all(&d);
     }
 

@@ -30,6 +30,8 @@ pub struct UiState {
     pub default_dirs: BTreeMap<String, String>,
     /// 配置文件位置（「设置」页显示、以及打开所在目录用）
     pub config_path: String,
+    /// 查重严格模式（关掉 mtime 快速路径）
+    pub strict: bool,
 }
 
 #[tauri::command]
@@ -59,6 +61,7 @@ pub fn get_state() -> UiState {
         area_names,
         default_dirs,
         config_path: config::config_path().to_string_lossy().to_string(),
+        strict: config::strict(),
     }
 }
 
@@ -68,6 +71,7 @@ pub fn save_settings(
     root: String,
     batch: String,
     dirs: BTreeMap<String, String>,
+    strict: bool,
 ) -> Result<(), String> {
     for (key, value) in &dirs {
         if let Some(err) = config::check_dir_setting(value) {
@@ -86,6 +90,7 @@ pub fn save_settings(
         Some(root.trim().to_string())
     });
     config::set_batch(batch.trim().to_string());
+    config::set_strict(strict);
     config::save().map_err(|e| format!("保存失败：{e}"))
 }
 

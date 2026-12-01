@@ -37,7 +37,8 @@ fn usage() -> String {
          --root PATH       照片库根目录（默认读配置文件 config，其次 {DEFAULT_ROOT}）\n  \
          --apply           确认清单后真正执行（不加只预演）\n  \
          --progress        输出机器可读的进度行和计划指纹（图形界面用）\n  \
-         --expect-plan X   带上预演时的清单指纹，执行前核对\n\
+         --expect-plan X   带上预演时的清单指纹，执行前核对\n  \
+         --strict          查重时强制全量 SHA-256（默认允许 mtime 快速路径）\n\
          \n\
          会改动文件的命令默认只预演。\n\
          当前目录设置：RAW={} 原图={} 成品={} 归档={} 视频={}\n",
@@ -60,6 +61,7 @@ struct Args {
     verify: bool,
     dedupe: bool,
     force: bool,
+    strict: bool,
 }
 
 fn parse_args(argv: &[String]) -> Result<Args, String> {
@@ -80,6 +82,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         verify: false,
         dedupe: false,
         force: false,
+        strict: false,
     };
 
     let mut i = 1;
@@ -96,6 +99,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 "--verify" => a.verify = true,
                 "--dedupe" => a.dedupe = true,
                 "--force" => a.force = true,
+                "--strict" => a.strict = true,
                 "--root" => {
                     i += 1;
                     a.root = Some(PathBuf::from(
@@ -157,6 +161,10 @@ pub fn run(argv: Vec<String>) -> i32 {
     }
 
     progress::enable(args.progress);
+    if args.strict || config::strict() {
+        // 全局生效：ingest / archive / doctor 的 all same_content 都走全量哈希
+        std::env::set_var("PHOTOFLOW_STRICT_HASH", "1");
+    }
     let root = resolve_root(&args);
 
     let result: Result<(), Failure> = match args.cmd.as_str() {

@@ -21,6 +21,8 @@ pub struct Config {
     pub root: Option<String>,
     pub batch: String,
     pub dirs: BTreeMap<String, String>,
+    /// 查重严格模式：关掉 mtime/指纹快速路径，强制全量 SHA-256。
+    pub strict: bool,
 }
 
 impl Default for Config {
@@ -35,6 +37,7 @@ impl Default for Config {
             root: None,
             batch: String::new(),
             dirs,
+            strict: false,
         }
     }
 }
@@ -75,6 +78,14 @@ pub fn set_root(v: Option<String>) {
 
 pub fn set_batch(v: String) {
     with(|c| c.batch = v);
+}
+
+pub fn strict() -> bool {
+    with(|c| c.strict)
+}
+
+pub fn set_strict(v: bool) {
+    with(|c| c.strict = v);
 }
 
 pub fn set_dirs(dirs: BTreeMap<String, String>) {
@@ -216,6 +227,9 @@ pub fn load() {
         if let Some(Json::Str(s)) = obj.get("batch") {
             c.batch = s.trim().to_string();
         }
+        if let Some(Json::Bool(b)) = obj.get("strict") {
+            c.strict = *b;
+        }
         if let Some(Json::Object(dirs)) = obj.get("dirs") {
             for (k, v) in dirs {
                 if let Json::Str(s) = v {
@@ -234,11 +248,19 @@ pub fn save() -> io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let (root, batch, dirs) = with(|c| (c.root.clone(), c.batch.clone(), c.dirs.clone()));
+    let (root, batch, dirs, strict) = with(|c| {
+        (
+            c.root.clone(),
+            c.batch.clone(),
+            c.dirs.clone(),
+            c.strict,
+        )
+    });
 
     let mut s = String::from("{\n");
     s.push_str(&format!("  \"root\": {},\n", json_str(root.as_deref().unwrap_or(""))));
     s.push_str(&format!("  \"batch\": {},\n", json_str(&batch)));
+    s.push_str(&format!("  \"strict\": {},\n", if strict { "true" } else { "false" }));
     s.push_str("  \"dirs\": {\n");
     let items: Vec<String> = dirs
         .iter()
@@ -487,6 +509,16 @@ mod tests {
                 other => panic!("{other:?}"),
             },
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn strict_flag_defaults_off_and_parses() {
+        assert!(!Config::default().strict);
+        let j = Json::parse(r#"{"strict":true}"#).expect("should parse");
+        match j {
+            Json::Object(o) => assert!(matches!(o.get("strict"), Some(Json::Bool(true)))),
+            _ => panic!("not object"),
         }
     }
 

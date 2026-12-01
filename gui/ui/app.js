@@ -435,6 +435,7 @@ async function saveSettings() {
       root: $("root").value.trim(),
       batch: $("batch").value.trim(),
       dirs,
+      strict: $("strict-mode").checked,
     });
     settingsHint("已保存。", "ok");
     status("目录设置已保存");
@@ -904,6 +905,7 @@ async function boot() {
   $("dir-ed").value = st.dirs.ed || "";
   $("dir-arc").value = st.dirs.arc || "";
   $("dir-vid").value = st.dirs.vid || "";
+  $("strict-mode").checked = !!st.strict;
   $("config-path").textContent = "配置文件：" + st.config_path;
 
   updateBatchLabels();

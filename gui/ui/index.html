@@ -184,6 +184,10 @@
       <label for="dir-arc">归档目录</label><input id="dir-arc" class="mono" spellcheck="false">
       <label for="dir-vid">视频目录</label><input id="dir-vid" class="mono" spellcheck="false">
     </div>
+    <label class="check settings-strict">
+      <input type="checkbox" id="strict-mode">
+      严格查重：每次都做全量 SHA-256（更慢，绝不依赖 mtime 快速路径）
+    </label>
     <p class="hint-line" id="settings-hint"></p>
     <div class="actions split">
       <div>

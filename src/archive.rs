@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use crate::fsops::{move_verified, same_content, MoveKind};
+use crate::fsops::{move_verified, same_content, same_content_strict, MoveKind};
 use crate::naming::{
     self, batch_dir, ext_lower, human, iter_files, name_raw, stem_lower, stem_raw, strip_ed,
 };
@@ -570,7 +570,8 @@ fn run_inner(
     // 删之前再比一次哈希：这中间要是被换过内容，就留着不动。
     for h in &p.redundant {
         let keep = p.arc_dir.join(name_raw(h));
-        if !same_content(h, &keep) {
+        // 删除是不可逆的，这一步必须全量哈希，不能走 mtime 快速路径
+        if !same_content_strict(h, &keep) {
             errors += 1;
             println!("{}{}: 删除重复份失败：内容已变化，未删除", ui::C_ERR, name_raw(h));
             continue;
