@@ -618,8 +618,7 @@ function clearPreview() {
   PREVIEW.batch = "";
   PREVIEW.view = null;
   PREVIEW.filter = "all";
-  thumbWindow = new Set();
-  pruneThumbQueue();
+  clearQueuedThumbs();
   clearSelection();
   $("preview-title").textContent = "还没选批次";
   $("preview-filter").innerHTML = "";
@@ -673,13 +672,19 @@ async function loadPreview(name, quiet = false) {
 const thumbCache = new Map();
 const thumbFailed = new Set();
 const thumbPending = new Set();
+const thumbVisible = new Set();
 const thumbQueue = [];
 let thumbActive = 0;
-const THUMB_MAX = 3;
 /// 只加载当前可见区域上下各 160px 内的缩略图，绝不一次铺满整个列表。
 const THUMB_MARGIN = 160;
-let thumbWindow = new Set();
+/// 同时最多开 4 个缩略图子进程；每张完成就立刻显示，不等一整批。
+const THUMB_CONCURRENCY = 4;
 let thumbRaf = 0;
+
+function assetUrl(p) {
+  const convert = window.__TAURI__ && window.__TAURI__.core && window.__TAURI__.core.convertFileSrc;
+  return convert ? convert(p) : p;
+}
 
 function showThumb(box, url) {
   box.innerHTML = "";
@@ -687,6 +692,7 @@ function showThumb(box, url) {
   img.src = url;
   img.alt = "";
   img.loading = "lazy";
+  img.addEventListener("error", () => showThumbFallback(box), { once: true });
   box.appendChild(img);
 }
 
@@ -712,27 +718,45 @@ function scheduleThumbWindow() {
   });
 }
 
+function thumbBoxesFor(path) {
+  return Array.from(document.querySelectorAll(".thumb-box")).filter(
+    (b) => b.dataset.path === path
+  );
+}
+
+function clearQueuedThumbs() {
+  for (const p of thumbQueue) thumbPending.delete(p);
+  thumbQueue.length = 0;
+  thumbVisible.clear();
+}
+
+function pruneThumbQueue() {
+  for (let i = thumbQueue.length - 1; i >= 0; i--) {
+    if (!thumbVisible.has(thumbQueue[i])) {
+      thumbPending.delete(thumbQueue[i]);
+      thumbQueue.splice(i, 1);
+    }
+  }
+}
+
 function updateThumbWindow() {
   const list = $("preview-list");
   if (!list || PREVIEW.mode !== "grid" || list.clientHeight === 0 || list.offsetParent === null) {
-    thumbWindow = new Set();
+    thumbVisible.clear();
     pruneThumbQueue();
     return;
   }
   const lr = list.getBoundingClientRect();
   const top = lr.top - THUMB_MARGIN;
   const bottom = lr.bottom + THUMB_MARGIN;
-  const win = new Set();
+  thumbVisible.clear();
+  const need = [];
   for (const box of document.querySelectorAll(".thumb-box")) {
     if (!box.isConnected) continue;
-    const r = box.getBoundingClientRect();
-    if (r.bottom >= top && r.top <= bottom) win.add(box.dataset.path);
-  }
-  thumbWindow = win;
-  pruneThumbQueue();
-  for (const box of document.querySelectorAll(".thumb-box")) {
     const path = box.dataset.path;
-    if (!win.has(path)) continue;
+    const r = box.getBoundingClientRect();
+    if (r.bottom < top || r.top > bottom) continue;
+    thumbVisible.add(path);
     if (thumbCache.has(path)) {
       showThumb(box, thumbCache.get(path));
       continue;
@@ -741,61 +765,53 @@ function updateThumbWindow() {
       showThumbFallback(box);
       continue;
     }
-    if (!thumbPending.has(path)) {
-      thumbPending.add(path);
-      thumbQueue.push({ path, box });
-    }
+    if (!thumbPending.has(path)) need.push(path);
+  }
+  for (const p of need) {
+    thumbPending.add(p);
+    thumbQueue.push(p);
   }
   pumpThumbs();
 }
 
-function pruneThumbQueue() {
-  for (let i = thumbQueue.length - 1; i >= 0; i--) {
-    if (!thumbWindow.has(thumbQueue[i].path)) {
-      thumbPending.delete(thumbQueue[i].path);
-      thumbQueue.splice(i, 1);
-    }
-  }
-}
-
 function pumpThumbs() {
-  while (thumbActive < THUMB_MAX && thumbQueue.length) {
-    const job = thumbQueue.shift();
-    // 排队期间滚出窗口的，直接放弃，不占用网络
-    if (!thumbWindow.has(job.path)) {
-      thumbPending.delete(job.path);
+  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length) {
+    const path = thumbQueue.shift();
+    if (!thumbVisible.has(path)) {
+      thumbPending.delete(path);
       continue;
     }
     thumbActive += 1;
-    loadThumb(job).finally(() => {
+    loadOneThumb(path);
+  }
+}
+
+function markThumbFailed(path) {
+  thumbFailed.add(path);
+  thumbBoxesFor(path).forEach(showThumbFallback);
+}
+
+function loadOneThumb(path) {
+  invoke("thumbnails", { paths: [path], size: 200 })
+    .then((list) => {
+      const item = list && list[0];
+      if (!item || !item.cache) {
+        markThumbFailed(path);
+        return;
+      }
+      const url = assetUrl(item.cache);
+      thumbCache.set(path, url);
+      thumbBoxesFor(path).forEach((b) => showThumb(b, url));
+    })
+    .catch(() => {
+      // 子进程整体崩溃/启动失败：只影响这一张，GUI 不受影响
+      markThumbFailed(path);
+    })
+    .finally(() => {
       thumbActive -= 1;
-      thumbPending.delete(job.path);
+      thumbPending.delete(path);
       pumpThumbs();
     });
-  }
-}
-
-function thumbBoxesFor(path) {
-  return Array.from(document.querySelectorAll(".thumb-box")).filter(
-    (b) => b.dataset.path === path
-  );
-}
-
-async function loadThumb({ path, box }) {
-  try {
-    const data = await invoke("thumbnail", { path, size: 200 });
-    let bytes;
-    if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
-    else if (data instanceof Uint8Array) bytes = data;
-    else bytes = new Uint8Array(data);
-    const url = URL.createObjectURL(new Blob([bytes], { type: "image/bmp" }));
-    thumbCache.set(path, url);
-    // 自动刷新可能已经把这个位置重新渲染成新的 box，这里统一补上
-    thumbBoxesFor(path).forEach((b) => showThumb(b, url));
-  } catch (e) {
-    thumbFailed.add(path);
-    thumbBoxesFor(path).forEach(showThumbFallback);
-  }
 }
 
 function selectFile(f, tag, el) {
@@ -912,20 +928,13 @@ function renderPreview() {
   const chips = $("preview-filter");
   const list = $("preview-list");
   const scrollTop = list.scrollTop;
+  clearQueuedThumbs();
   const selectedPath = PREVIEW.selected ? PREVIEW.selected.path : null;
   chips.innerHTML = "";
   list.innerHTML = "";
   if (!v) {
     clearSelection();
     return;
-  }
-  if (PREVIEW.mode === "grid") {
-    thumbWindow = new Set();
-    pruneThumbQueue();
-  } else {
-    // 列表模式不加载缩略图：把排队中的请求全部取消
-    thumbWindow = new Set();
-    pruneThumbQueue();
   }
 
   const counts = {};

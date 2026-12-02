@@ -643,21 +643,151 @@ pub fn notify(app: AppHandle, title: String, body: String) -> Result<(), String>
         .map_err(|e| format!("通知发送失败：{e}"))
 }
 
-/// 批次预览缩略图：返回 BMP 字节，前端转成 Blob URL。磁盘缓存命中就不会再调 Shell。
+#[derive(Serialize)]
+pub struct ThumbOutcome {
+    pub path: String,
+    pub cache: Option<String>,
+    pub error: Option<String>,
+}
+
+/// 批量缩略图：命中缓存直接返回路径；未命中的交给最多 4 个 `__thumb` 子进程并发生成。
+/// 子进程崩溃只会让当前这批变成占位，不会把 GUI 一起带走。
 #[tauri::command]
-pub async fn thumbnail(path: String, size: u32) -> Result<tauri::ipc::Response, String> {
-    tauri::async_runtime::spawn_blocking(move || thumbnail_blocking(path, size))
+pub async fn thumbnails(paths: Vec<String>, size: u32) -> Result<Vec<ThumbOutcome>, String> {
+    tauri::async_runtime::spawn_blocking(move || thumbnails_blocking(paths, size))
         .await
         .map_err(|e| format!("缩略图任务异常：{e}"))?
 }
 
-fn thumbnail_blocking(path: String, size: u32) -> Result<tauri::ipc::Response, String> {
-    let p = PathBuf::from(&path);
-    if !p.is_file() {
-        return Err("文件不存在".into());
+fn thumbnails_blocking(paths: Vec<String>, size: u32) -> Result<Vec<ThumbOutcome>, String> {
+    let mut results: Vec<Option<ThumbOutcome>> = (0..paths.len()).map(|_| None).collect();
+    let mut missing: Vec<(usize, String)> = Vec::new();
+
+    for (i, p) in paths.iter().enumerate() {
+        if let Ok(cache) = crate::thumbs::cache_path(Path::new(p), size) {
+            if cache.metadata().map(|m| m.len() > 0).unwrap_or(false) {
+                results[i] = Some(ThumbOutcome {
+                    path: p.clone(),
+                    cache: Some(cache.to_string_lossy().to_string()),
+                    error: None,
+                });
+                continue;
+            }
+        }
+        missing.push((i, p.clone()));
     }
-    let bytes = crate::thumbs::cached_thumbnail(&p, size)?;
-    Ok(tauri::ipc::Response::new(bytes))
+    if missing.is_empty() {
+        return Ok(results.into_iter().flatten().collect());
+    }
+
+    let exe = std::env::current_exe().map_err(|e| format!("定位自身失败：{e}"))?;
+    let per = (missing.len() + 3) / 4;
+    let mut children: Vec<(Vec<(usize, String)>, std::process::Child)> = Vec::new();
+    for chunk in missing.chunks(per.max(1)) {
+        let chunk = chunk.to_vec();
+        let mut cmd = Command::new(&exe);
+        cmd.arg("__thumb")
+            .arg(size.to_string())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (_, p) in &chunk {
+            cmd.arg(p);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                #[cfg(windows)]
+                job::attach(&child);
+                children.push((chunk, child));
+            }
+            Err(e) => {
+                for (i, p) in chunk {
+                    results[i] = Some(ThumbOutcome {
+                        path: p,
+                        cache: None,
+                        error: Some(format!("启动缩略图进程失败：{e}")),
+                    });
+                }
+            }
+        }
+    }
+
+    for (chunk, child) in children {
+        // Shell/RAW 解码器偶尔会挂住。给每个子进程一个 30 秒上限，
+        // 超时就 taskkill，避免一个坏文件把整批缩略图永远卡在“加载中”。
+        let pid = child.id();
+        let done = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = done.clone();
+        std::thread::spawn(move || {
+            for _ in 0..300 {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            #[cfg(windows)]
+            {
+                let pid = pid.to_string();
+                let _ = Command::new("taskkill")
+                    .args(["/PID", pid.as_str(), "/T", "/F"])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(not(windows))]
+            let _ = pid;
+        });
+        let waited = child.wait_with_output();
+        done.store(true, Ordering::Relaxed);
+        let output = match waited {
+            Ok(o) => o,
+            Err(e) => {
+                for (i, p) in chunk {
+                    results[i] = Some(ThumbOutcome {
+                        path: p,
+                        cache: None,
+                        error: Some(format!("缩略图进程失败：{e}")),
+                    });
+                }
+                continue;
+            }
+        };
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut map: std::collections::HashMap<String, (Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
+        for line in text.lines() {
+            let mut bits = line.splitn(3, '\t');
+            match (bits.next(), bits.next(), bits.next()) {
+                (Some("OK"), Some(cache), Some(src)) => {
+                    map.insert(src.to_string(), (Some(cache.to_string()), None));
+                }
+                (Some("ERR"), Some(src), Some(msg)) => {
+                    map.insert(src.to_string(), (None, Some(msg.to_string())));
+                }
+                _ => {}
+            }
+        }
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        for (i, p) in chunk {
+            let (cache, error) = match map.remove(&p) {
+                Some((cache, error)) => (cache, error),
+                None => (
+                    None,
+                    Some(if stderr.is_empty() {
+                        format!("缩略图子进程异常退出（{}）", output.status)
+                    } else {
+                        format!("缩略图子进程异常退出：{stderr}")
+                    }),
+                ),
+            };
+            results[i] = Some(ThumbOutcome {
+                path: p,
+                cache,
+                error,
+            });
+        }
+    }
+
+    Ok(results.into_iter().flatten().collect())
 }
 
 /// 在资源管理器里选中这个文件（不是打开它）。
