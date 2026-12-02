@@ -8,6 +8,7 @@
 //! 这样界面和命令行是同一份代码、同一个 exe，不存在「哪个版本行为不一样」的问题。
 
 mod commands;
+mod thumbs;
 
 use std::time::Duration;
 use tauri::Manager;
@@ -21,6 +22,7 @@ fn main() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_notification::init())
         .invoke_handler(tauri::generate_handler![
             commands::get_state,
             commands::save_settings,
@@ -33,6 +35,9 @@ fn main() {
             commands::cancel_run,
             commands::pick_directory,
             commands::open_path,
+            commands::thumbnail,
+            commands::notify,
+            commands::reveal_path,
         ])
         .on_window_event(|window, event| {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {

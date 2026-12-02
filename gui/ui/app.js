@@ -164,6 +164,25 @@ function renderProblems() {
   }
 }
 
+function maybeNotify(name, apply, res) {
+  const focused = document.hasFocus() && !document.hidden;
+  const important = res.cancelled || res.code !== 0;
+  if (focused && !important) return;
+  let body;
+  if (res.cancelled) {
+    body = `${TITLE[name] || name} 已取消`;
+  } else if (name === "doctor") {
+    body = res.code === 0 ? "体检完成" : `体检结束，退出码 ${res.code}`;
+  } else if (res.code === 0) {
+    body = apply ? `${TITLE[name] || name} 完成` : `${TITLE[name] || name} 预演完成`;
+  } else if (res.code === 1) {
+    body = "完成，但有失败项";
+  } else {
+    body = `结束，退出码 ${res.code}`;
+  }
+  invoke("notify", { title: "photoflow · " + (TITLE[name] || name), body }).catch(() => {});
+}
+
 // ---------------------------------------------------------------- 跑命令
 
 async function start(name, apply) {
@@ -221,6 +240,7 @@ async function start(name, apply) {
 
   try {
     const res = await invoke("run_command", { req });
+    maybeNotify(name, apply, res);
     if (res.cancelled) {
       invalidate(name);
       setBar(name, 0);
@@ -266,6 +286,10 @@ async function start(name, apply) {
   } catch (e) {
     appendLine(name, "启动失败：" + e);
     addProblem(name, "启动失败：" + e, "err");
+    invoke("notify", {
+      title: "photoflow · " + (TITLE[name] || name),
+      body: "启动失败：" + e,
+    }).catch(() => {});
     status("结束");
   } finally {
     busy = false;
@@ -536,7 +560,7 @@ async function openConfigDir() {
 
 // ---------------------------------------------------------------- 批次预览
 
-const PREVIEW = { batch: "", view: null, filter: "all", loading: false };
+const PREVIEW = { batch: "", view: null, filter: "all", loading: false, mode: "list", selected: null };
 
 const PREVIEW_DIRS = [
   { key: "raw", label: "RAW 目录", short: "RAW" },
@@ -594,6 +618,9 @@ function clearPreview() {
   PREVIEW.batch = "";
   PREVIEW.view = null;
   PREVIEW.filter = "all";
+  thumbWindow = new Set();
+  pruneThumbQueue();
+  clearSelection();
   $("preview-title").textContent = "还没选批次";
   $("preview-filter").innerHTML = "";
   const list = $("preview-list");
@@ -643,10 +670,198 @@ async function loadPreview(name, quiet = false) {
   }
 }
 
-function appendFileRow(list, tag, f) {
+const thumbCache = new Map();
+const thumbFailed = new Set();
+const thumbPending = new Set();
+const thumbQueue = [];
+let thumbActive = 0;
+const THUMB_MAX = 3;
+/// 只加载当前可见区域上下各 160px 内的缩略图，绝不一次铺满整个列表。
+const THUMB_MARGIN = 160;
+let thumbWindow = new Set();
+let thumbRaf = 0;
+
+function showThumb(box, url) {
+  box.innerHTML = "";
+  const img = document.createElement("img");
+  img.src = url;
+  img.alt = "";
+  img.loading = "lazy";
+  box.appendChild(img);
+}
+
+function showThumbFallback(box) {
+  box.innerHTML = "";
+  const s = document.createElement("span");
+  s.className = "thumb-fallback";
+  s.textContent = "无缩略图";
+  box.appendChild(s);
+}
+
+/// 已缓存的直接显示；没缓存/没失败的保持空占位，等滚动窗口轮到它。
+function hydrateThumb(box, path) {
+  if (thumbCache.has(path)) showThumb(box, thumbCache.get(path));
+  else if (thumbFailed.has(path)) showThumbFallback(box);
+}
+
+function scheduleThumbWindow() {
+  if (thumbRaf) return;
+  thumbRaf = requestAnimationFrame(() => {
+    thumbRaf = 0;
+    updateThumbWindow();
+  });
+}
+
+function updateThumbWindow() {
+  const list = $("preview-list");
+  if (!list || PREVIEW.mode !== "grid" || list.clientHeight === 0 || list.offsetParent === null) {
+    thumbWindow = new Set();
+    pruneThumbQueue();
+    return;
+  }
+  const lr = list.getBoundingClientRect();
+  const top = lr.top - THUMB_MARGIN;
+  const bottom = lr.bottom + THUMB_MARGIN;
+  const win = new Set();
+  for (const box of document.querySelectorAll(".thumb-box")) {
+    if (!box.isConnected) continue;
+    const r = box.getBoundingClientRect();
+    if (r.bottom >= top && r.top <= bottom) win.add(box.dataset.path);
+  }
+  thumbWindow = win;
+  pruneThumbQueue();
+  for (const box of document.querySelectorAll(".thumb-box")) {
+    const path = box.dataset.path;
+    if (!win.has(path)) continue;
+    if (thumbCache.has(path)) {
+      showThumb(box, thumbCache.get(path));
+      continue;
+    }
+    if (thumbFailed.has(path)) {
+      showThumbFallback(box);
+      continue;
+    }
+    if (!thumbPending.has(path)) {
+      thumbPending.add(path);
+      thumbQueue.push({ path, box });
+    }
+  }
+  pumpThumbs();
+}
+
+function pruneThumbQueue() {
+  for (let i = thumbQueue.length - 1; i >= 0; i--) {
+    if (!thumbWindow.has(thumbQueue[i].path)) {
+      thumbPending.delete(thumbQueue[i].path);
+      thumbQueue.splice(i, 1);
+    }
+  }
+}
+
+function pumpThumbs() {
+  while (thumbActive < THUMB_MAX && thumbQueue.length) {
+    const job = thumbQueue.shift();
+    // 排队期间滚出窗口的，直接放弃，不占用网络
+    if (!thumbWindow.has(job.path)) {
+      thumbPending.delete(job.path);
+      continue;
+    }
+    thumbActive += 1;
+    loadThumb(job).finally(() => {
+      thumbActive -= 1;
+      thumbPending.delete(job.path);
+      pumpThumbs();
+    });
+  }
+}
+
+function thumbBoxesFor(path) {
+  return Array.from(document.querySelectorAll(".thumb-box")).filter(
+    (b) => b.dataset.path === path
+  );
+}
+
+async function loadThumb({ path, box }) {
+  try {
+    const data = await invoke("thumbnail", { path, size: 200 });
+    let bytes;
+    if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+    else if (data instanceof Uint8Array) bytes = data;
+    else bytes = new Uint8Array(data);
+    const url = URL.createObjectURL(new Blob([bytes], { type: "image/bmp" }));
+    thumbCache.set(path, url);
+    // 自动刷新可能已经把这个位置重新渲染成新的 box，这里统一补上
+    thumbBoxesFor(path).forEach((b) => showThumb(b, url));
+  } catch (e) {
+    thumbFailed.add(path);
+    thumbBoxesFor(path).forEach(showThumbFallback);
+  }
+}
+
+function selectFile(f, tag, el) {
+  PREVIEW.selected = { ...f, tag };
+  document
+    .querySelectorAll(".file-row.selected, .thumb-card.selected")
+    .forEach((x) => x.classList.remove("selected"));
+  if (el) el.classList.add("selected");
+  $("pd-name").textContent = f.name;
+  $("pd-meta").textContent =
+    fmtSize(f.size) + (f.date ? " · " + f.date : "") + " · " + tag;
+  $("pd-path").textContent = f.path;
+  $("pd-path").title = f.path;
+  $("preview-detail").hidden = false;
+}
+
+function clearSelection() {
+  PREVIEW.selected = null;
+  document
+    .querySelectorAll(".file-row.selected, .thumb-card.selected")
+    .forEach((x) => x.classList.remove("selected"));
+  $("preview-detail").hidden = true;
+}
+
+async function openFile(path) {
+  try {
+    await invoke("open_path", { path });
+  } catch (e) {
+    status("打不开：" + e);
+  }
+}
+
+async function openSelectedFile() {
+  if (PREVIEW.selected) await openFile(PREVIEW.selected.path);
+}
+
+async function revealSelectedFile() {
+  if (!PREVIEW.selected) return;
+  try {
+    await invoke("reveal_path", { path: PREVIEW.selected.path });
+  } catch (e) {
+    status("打不开：" + e);
+  }
+}
+
+async function copySelectedPath() {
+  if (!PREVIEW.selected) return;
+  const text = PREVIEW.selected.path;
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    document.body.appendChild(ta);
+    ta.select();
+    document.execCommand("copy");
+    ta.remove();
+  }
+  status("已复制路径");
+}
+
+function appendFileRow(list, tag, f, selectedPath) {
   const row = document.createElement("div");
   row.className = "file-row";
-  row.title = f.path + "\n双击在资源管理器中打开所在目录";
+  row.title = f.path + "\n双击打开文件";
+  if (selectedPath && f.path === selectedPath) row.classList.add("selected");
 
   const t = document.createElement("span");
   t.className = "file-tag";
@@ -661,14 +876,35 @@ function appendFileRow(list, tag, f) {
   meta.textContent = fmtSize(f.size) + (f.date ? " · " + f.date : "");
 
   row.append(t, nm, meta);
-  row.addEventListener("dblclick", async () => {
-    try {
-      await invoke("open_path", { path: dirOfPath(f.path) });
-    } catch (e) {
-      status("打不开：" + e);
-    }
-  });
+  row.addEventListener("click", () => selectFile(f, tag, row));
+  row.addEventListener("dblclick", () => openFile(f.path));
   list.appendChild(row);
+}
+
+function appendThumbCard(list, tag, f, selectedPath) {
+  const card = document.createElement("div");
+  card.className = "thumb-card";
+  card.title = f.path + "\n双击打开文件";
+  if (selectedPath && f.path === selectedPath) card.classList.add("selected");
+
+  const box = document.createElement("div");
+  box.className = "thumb-box";
+  box.dataset.path = f.path;
+
+  const nm = document.createElement("div");
+  nm.className = "thumb-name";
+  nm.textContent = f.name;
+  const meta = document.createElement("div");
+  meta.className = "thumb-meta";
+  meta.textContent =
+    (f.kind === "video" ? "视频 · " : tag + " · ") +
+    fmtSize(f.size) +
+    (f.date ? " · " + f.date : "");
+
+  card.append(box, nm, meta);
+  card.addEventListener("click", () => selectFile(f, tag, card));
+  card.addEventListener("dblclick", () => openFile(f.path));
+  list.appendChild(card);
 }
 
 function renderPreview() {
@@ -676,9 +912,21 @@ function renderPreview() {
   const chips = $("preview-filter");
   const list = $("preview-list");
   const scrollTop = list.scrollTop;
+  const selectedPath = PREVIEW.selected ? PREVIEW.selected.path : null;
   chips.innerHTML = "";
   list.innerHTML = "";
-  if (!v) return;
+  if (!v) {
+    clearSelection();
+    return;
+  }
+  if (PREVIEW.mode === "grid") {
+    thumbWindow = new Set();
+    pruneThumbQueue();
+  } else {
+    // 列表模式不加载缩略图：把排队中的请求全部取消
+    thumbWindow = new Set();
+    pruneThumbQueue();
+  }
 
   const counts = {};
   let all = 0;
@@ -702,6 +950,7 @@ function renderPreview() {
   for (const d of PREVIEW_DIRS) addChip(d.key, d.short + " " + counts[d.key]);
 
   $("preview-title").textContent = v.batch;
+  let selectedStillThere = false;
 
   for (const d of PREVIEW_DIRS) {
     if (PREVIEW.filter !== "all" && PREVIEW.filter !== d.key) continue;
@@ -724,7 +973,20 @@ function renderPreview() {
 
     if (!dv.files.length) continue;
     const rows = dv.files.slice(0, PREVIEW_RENDER_MAX);
-    for (const f of rows) appendFileRow(list, d.short, f);
+    const container = document.createElement("div");
+    if (PREVIEW.mode === "grid") container.className = "preview-grid";
+    for (const f of rows) {
+      if (PREVIEW.mode === "grid") appendThumbCard(container, d.short, f, selectedPath);
+      else appendFileRow(container, d.short, f, selectedPath);
+      if (selectedPath && f.path === selectedPath) selectedStillThere = true;
+    }
+    list.appendChild(container);
+    if (PREVIEW.mode === "grid") {
+      container
+        .querySelectorAll(".thumb-box")
+        .forEach((box) => hydrateThumb(box, box.dataset.path));
+      scheduleThumbWindow();
+    }
     if (dv.files.length > rows.length) {
       const more = document.createElement("div");
       more.className = "preview-empty";
@@ -733,7 +995,15 @@ function renderPreview() {
       list.appendChild(more);
     }
   }
+  if (selectedPath && !selectedStillThere) clearSelection();
   list.scrollTop = scrollTop;
+}
+
+function setPreviewMode(mode) {
+  PREVIEW.mode = mode;
+  $("preview-mode-list").classList.toggle("active", mode === "list");
+  $("preview-mode-grid").classList.toggle("active", mode === "grid");
+  renderPreview();
 }
 
 // ---------------------------------------------------------------- 批次看板
@@ -850,6 +1120,7 @@ async function boot() {
       if (name === "preview") {
         refreshBatches();
         if (PREVIEW.batch) loadPreview(PREVIEW.batch, true);
+        scheduleThumbWindow();
       }
     });
   });
@@ -895,6 +1166,13 @@ async function boot() {
   });
   $("new-close").addEventListener("click", closeNewPop);
   $("new-pop").addEventListener("click", (ev) => ev.stopPropagation());
+  $("preview-list").addEventListener("scroll", scheduleThumbWindow, { passive: true });
+  window.addEventListener("resize", scheduleThumbWindow);
+  $("preview-mode-list").addEventListener("click", () => setPreviewMode("list"));
+  $("preview-mode-grid").addEventListener("click", () => setPreviewMode("grid"));
+  $("pd-open").addEventListener("click", openSelectedFile);
+  $("pd-reveal").addEventListener("click", revealSelectedFile);
+  $("pd-copy").addEventListener("click", copySelectedPath);
   $("cancel-run").addEventListener("click", async () => {
     $("cancel-run").disabled = true;
     status("正在取消…");
@@ -920,6 +1198,15 @@ async function boot() {
     if (ev.key === "Escape") {
       closeNewPop();
       $("error-panel").hidden = true;
+    }
+    if (
+      ev.key === "Enter" &&
+      activeTab() === "preview" &&
+      PREVIEW.selected &&
+      !["INPUT", "TEXTAREA", "SELECT", "BUTTON"].includes(ev.target.tagName)
+    ) {
+      ev.preventDefault();
+      openSelectedFile();
     }
   });
   $("batch-menu").addEventListener("click", (ev) => {

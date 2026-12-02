@@ -724,3 +724,64 @@ button.small.needs-create:hover { background: #2b2f36; border-color: #2b2f36; }
   color: var(--faint);
   font-size: 11.5px;
 }
+
+/* ---------------------------------------------------------------- 预览详情 / 缩略图 */
+
+.preview-modes { display: flex; gap: 4px; }
+
+.preview-detail {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--console);
+  font-size: 12px;
+}
+
+.preview-detail[hidden] { display: none; }
+.pd-text { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; min-width: 0; flex: 1; }
+.pd-name { font-family: var(--mono); color: var(--ink); font-size: 12.5px; }
+.pd-meta { color: var(--muted); white-space: nowrap; }
+.pd-path { color: var(--faint); font-family: var(--mono); font-size: 11.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.pd-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+
+.file-row.selected { background: var(--chip); }
+
+.preview-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(146px, 1fr));
+  gap: 10px;
+  padding: 2px 0 12px;
+}
+
+.thumb-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  cursor: default;
+}
+
+.thumb-card.selected { border-color: #b9bfc7; box-shadow: 0 0 0 1px #b9bfc7 inset; }
+.thumb-card:hover { border-color: #c9cdd4; }
+
+.thumb-box {
+  position: relative;
+  aspect-ratio: 1 / 1;
+  border-radius: 4px;
+  background: var(--chip);
+  overflow: hidden;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.thumb-box img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.thumb-fallback { color: var(--faint); font-family: var(--mono); font-size: 11px; }
+.thumb-name { margin-top: 5px; font-family: var(--mono); font-size: 11.5px; color: var(--ink-soft); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.thumb-meta { font-size: 10.5px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

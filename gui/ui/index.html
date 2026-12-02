@@ -151,7 +151,23 @@
       <div class="preview-main">
         <div class="preview-head">
           <span class="preview-title" id="preview-title">还没选批次</span>
+          <div class="preview-modes">
+            <button id="preview-mode-list" class="chip active" type="button">列表</button>
+            <button id="preview-mode-grid" class="chip" type="button">缩略图</button>
+          </div>
           <div class="chips" id="preview-filter"></div>
+        </div>
+        <div class="preview-detail" id="preview-detail" hidden>
+          <div class="pd-text">
+            <span class="pd-name" id="pd-name"></span>
+            <span class="pd-meta" id="pd-meta"></span>
+            <span class="pd-path" id="pd-path"></span>
+          </div>
+          <div class="pd-actions">
+            <button id="pd-open" class="small" type="button">打开图片</button>
+            <button id="pd-reveal" class="small" type="button">在资源管理器中显示</button>
+            <button id="pd-copy" class="small" type="button">复制路径</button>
+          </div>
         </div>
         <div class="preview-list" id="preview-list">
           <div class="preview-empty">在左边选一个批次。</div>

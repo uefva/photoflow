@@ -100,7 +100,13 @@ pub fn save_settings(
 
 /// 刷新批次下拉框：四个业务目录里出现过的批次名，去重后倒序（新的在前）。
 #[tauri::command]
-pub fn list_batches(root: String) -> Vec<String> {
+pub async fn list_batches(root: String) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || list_batches_blocking(root))
+        .await
+        .unwrap_or_default()
+}
+
+fn list_batches_blocking(root: String) -> Vec<String> {
     let root = PathBuf::from(root.trim());
     if root.as_os_str().is_empty() {
         return Vec::new();
@@ -209,7 +215,13 @@ pub struct RootStatus {
 }
 
 #[tauri::command]
-pub fn root_status(root: String) -> RootStatus {
+pub async fn root_status(root: String) -> RootStatus {
+    tauri::async_runtime::spawn_blocking(move || root_status_blocking(root))
+        .await
+        .unwrap_or_else(|_| RootStatus { state: "missing".into(), message: "读取目录状态失败".into() })
+}
+
+fn root_status_blocking(root: String) -> RootStatus {
     let raw = root.trim();
     if raw.is_empty() {
         return RootStatus {
@@ -265,7 +277,13 @@ pub struct BatchStatus {
 }
 
 #[tauri::command]
-pub fn batch_status(root: String, batch: String) -> Result<BatchStatus, String> {
+pub async fn batch_status(root: String, batch: String) -> Result<BatchStatus, String> {
+    tauri::async_runtime::spawn_blocking(move || batch_status_blocking(root, batch))
+        .await
+        .map_err(|e| format!("任务异常：{e}"))?
+}
+
+fn batch_status_blocking(root: String, batch: String) -> Result<BatchStatus, String> {
     let root = PathBuf::from(root.trim());
     if root.as_os_str().is_empty() {
         return Err("还没设置照片库根目录".into());
@@ -293,7 +311,13 @@ pub fn batch_status(root: String, batch: String) -> Result<BatchStatus, String> 
 
 /// 「批次预览」页签：列出一个批次四个目录里的文件。只读。
 #[tauri::command]
-pub fn list_batch(root: String, batch: String) -> Result<BatchView, String> {
+pub async fn list_batch(root: String, batch: String) -> Result<BatchView, String> {
+    tauri::async_runtime::spawn_blocking(move || list_batch_blocking(root, batch))
+        .await
+        .map_err(|e| format!("任务异常：{e}"))?
+}
+
+fn list_batch_blocking(root: String, batch: String) -> Result<BatchView, String> {
     let root = PathBuf::from(root.trim());
     if root.as_os_str().is_empty() {
         return Err("还没设置照片库根目录".into());
@@ -607,19 +631,137 @@ pub fn pick_directory(app: AppHandle, title: String) -> Option<String> {
     picked.and_then(|p| p.into_path().ok()).map(|p: PathBuf| p.to_string_lossy().to_string())
 }
 
-/// 在文件管理器里打开一个路径。
+/// 系统通知：任务失败、取消，或窗口不在前台时提示完成。
 #[tauri::command]
-pub fn open_path(path: String) -> Result<(), String> {
+pub fn notify(app: AppHandle, title: String, body: String) -> Result<(), String> {
+    use tauri_plugin_notification::NotificationExt;
+    app.notification()
+        .builder()
+        .title(title)
+        .body(body)
+        .show()
+        .map_err(|e| format!("通知发送失败：{e}"))
+}
+
+/// 批次预览缩略图：返回 BMP 字节，前端转成 Blob URL。磁盘缓存命中就不会再调 Shell。
+#[tauri::command]
+pub async fn thumbnail(path: String, size: u32) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || thumbnail_blocking(path, size))
+        .await
+        .map_err(|e| format!("缩略图任务异常：{e}"))?
+}
+
+fn thumbnail_blocking(path: String, size: u32) -> Result<tauri::ipc::Response, String> {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Err("文件不存在".into());
+    }
+    let bytes = crate::thumbs::cached_thumbnail(&p, size)?;
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+/// 在资源管理器里选中这个文件（不是打开它）。
+#[tauri::command]
+pub async fn reveal_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || reveal_path_blocking(path))
+        .await
+        .map_err(|e| format!("任务异常：{e}"))?
+}
+
+fn reveal_path_blocking(path: String) -> Result<(), String> {
     let p = Path::new(&path);
     if p.as_os_str().is_empty() {
         return Err("路径是空的".into());
     }
+    if !p.exists() {
+        return Err(format!("路径不存在：{}", p.display()));
+    }
     #[cfg(windows)]
-    let spawned = Command::new("explorer").arg(p).spawn();
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+        use windows::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let pidl = ILCreateFromPathW(&HSTRING::from(path.as_str()));
+            if pidl.is_null() {
+                return Err(format!("无法解析路径：{}", p.display()));
+            }
+            let result = SHOpenFolderAndSelectItems(pidl, None, 0);
+            ILFree(Some(pidl as *const _));
+            return result.map_err(|e| format!("打不开资源管理器：{e}"));
+        }
+    }
     #[cfg(target_os = "macos")]
-    let spawned = Command::new("open").arg(p).spawn();
+    {
+        Command::new("open")
+            .arg("-R")
+            .arg(p)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打不开：{e}"))
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let spawned = Command::new("xdg-open").arg(p).spawn();
+    {
+        Command::new("xdg-open")
+            .arg(p.parent().unwrap_or(p))
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打不开：{e}"))
+    }
+}
 
-    spawned.map(|_| ()).map_err(|e| format!("打不开：{e}"))
+/// 在文件管理器里打开一个路径。
+#[tauri::command]
+pub async fn open_path(path: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || open_path_blocking(path))
+        .await
+        .map_err(|e| format!("任务异常：{e}"))?
+}
+
+fn open_path_blocking(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if p.as_os_str().is_empty() {
+        return Err("路径是空的".into());
+    }
+    if !p.exists() {
+        return Err(format!("路径不存在：{}", p.display()));
+    }
+    #[cfg(windows)]
+    {
+        use windows::core::HSTRING;
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                &HSTRING::from("open"),
+                &HSTRING::from(path.as_str()),
+                None,
+                None,
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result.0 as isize;
+        if code <= 32 {
+            return Err(format!("打不开（ShellExecute 返回 {code}）：{}", p.display()));
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("open")
+            .arg(p)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打不开：{e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        Command::new("xdg-open")
+            .arg(p)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打不开：{e}"))
+    }
 }
