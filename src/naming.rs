@@ -7,6 +7,7 @@
 //! 目录名不是写死的：从 `config` 里取（配置文件或默认值），
 //! 这样「设置」里改过的名字在 CLI 上同样生效。
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -321,17 +322,53 @@ pub fn batch_dir(base: &Path, name: &str) -> Result<PathBuf, String> {
     Ok(target)
 }
 
+thread_local! {
+    /// 扫描时读不到的目录。和「空目录」区分开，命令结束时统一检查。
+    static SCAN_ERRORS: RefCell<Vec<PathBuf>> = RefCell::new(Vec::new());
+}
+
+pub fn reset_scan_errors() {
+    SCAN_ERRORS.with(|v| v.borrow_mut().clear());
+}
+
+pub fn take_scan_errors() -> Vec<PathBuf> {
+    let mut v = SCAN_ERRORS.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    v.sort();
+    v.dedup();
+    v
+}
+
+fn note_scan_error(path: &Path) {
+    SCAN_ERRORS.with(|v| v.borrow_mut().push(path.to_path_buf()));
+}
+
 /// 列出批次目录，跳过 `_logs` 这类下划线/点开头的辅助目录。
 pub fn batch_name_list(folder: &Path) -> Vec<String> {
     let mut out = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(folder) {
-        for ent in rd.flatten() {
-            let name = ent.file_name().to_string_lossy().to_string();
-            if name.starts_with('_') || name.starts_with('.') {
-                continue;
+    match std::fs::read_dir(folder) {
+        Ok(rd) => {
+            for ent in rd {
+                let ent = match ent {
+                    Ok(e) => e,
+                    Err(e) => {
+                        if e.kind() != std::io::ErrorKind::NotFound {
+                            note_scan_error(folder);
+                        }
+                        continue;
+                    }
+                };
+                let name = ent.file_name().to_string_lossy().to_string();
+                if name.starts_with('_') || name.starts_with('.') {
+                    continue;
+                }
+                if ent.path().is_dir() {
+                    out.push(name);
+                }
             }
-            if ent.path().is_dir() {
-                out.push(name);
+        }
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                note_scan_error(folder);
             }
         }
     }
@@ -340,6 +377,20 @@ pub fn batch_name_list(folder: &Path) -> Vec<String> {
 }
 
 // ---------------------------------------------------------------- 文件枚举
+
+/// 目录是不是空的。读不到时返回 false（不把它当成「空目录」），
+/// 同时把错误记进扫描错误列表，由命令统一报告。
+pub fn dir_is_empty(folder: &Path) -> bool {
+    match std::fs::read_dir(folder) {
+        Ok(mut rd) => rd.next().is_none(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                note_scan_error(folder);
+            }
+            false
+        }
+    }
+}
 
 /// 递归列文件，跳过系统目录。按小写全路径排序，保证多次运行顺序一致
 /// （对应 Python 的 `sorted(..., key=lambda p: str(p).lower())`）。
@@ -353,13 +404,30 @@ pub fn iter_files(folder: &Path) -> Vec<PathBuf> {
 fn walk(folder: &Path, out: &mut Vec<PathBuf>) {
     let rd = match std::fs::read_dir(folder) {
         Ok(rd) => rd,
-        Err(_) => return,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                note_scan_error(folder);
+            }
+            return;
+        }
     };
-    for ent in rd.flatten() {
+    for ent in rd {
+        let ent = match ent {
+            Ok(e) => e,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    note_scan_error(folder);
+                }
+                continue;
+            }
+        };
         let path = ent.path();
         let ft = match ent.file_type() {
             Ok(ft) => ft,
-            Err(_) => continue,
+            Err(_) => {
+                note_scan_error(&path);
+                continue;
+            }
         };
         if ft.is_dir() {
             let name = path

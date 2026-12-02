@@ -998,6 +998,10 @@ async function boot() {
   $("dir-vid").value = st.dirs.vid || "";
   $("strict-mode").checked = !!st.strict;
   $("config-path").textContent = "配置文件：" + st.config_path;
+  if (st.config_error) {
+    settingsHint(st.config_error + "（已拒绝覆盖，请先修好或删掉配置文件）", "err");
+    addProblem("配置", st.config_error, "err");
+  }
 
   updateBatchLabels();
   updateRootHint();

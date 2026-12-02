@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use crate::naming::{
@@ -23,6 +23,9 @@ pub struct Config {
     pub dirs: BTreeMap<String, String>,
     /// 查重严格模式：关掉 mtime/指纹快速路径，强制全量 SHA-256。
     pub strict: bool,
+    /// 配置文件存在但读不懂时置位：禁止 save 覆盖，免得被默认值洗白。
+    pub read_only: bool,
+    pub load_error: Option<String>,
 }
 
 impl Default for Config {
@@ -38,6 +41,8 @@ impl Default for Config {
             batch: String::new(),
             dirs,
             strict: false,
+            read_only: false,
+            load_error: None,
         }
     }
 }
@@ -82,6 +87,10 @@ pub fn set_batch(v: String) {
 
 pub fn strict() -> bool {
     with(|c| c.strict)
+}
+
+pub fn load_error() -> Option<String> {
+    with(|c| c.load_error.clone())
 }
 
 pub fn set_strict(v: bool) {
@@ -189,14 +198,20 @@ pub fn dirs_conflict() -> Option<String> {
 /// 读配置文件。读不到、或某一项不合法，就保留当前值（进程启动时即默认值）。
 pub fn load() {
     let path = config_path();
+    with(|c| {
+        c.read_only = false;
+        c.load_error = None;
+    });
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return,
         Err(e) => {
-            eprintln!(
-                "警告：配置文件读不出来，已忽略 {}：{e}",
-                path.display()
-            );
+            let msg = format!("配置文件读不出来，已忽略 {}：{e}", path.display());
+            eprintln!("警告：{msg}");
+            with(|c| {
+                c.read_only = true;
+                c.load_error = Some(msg);
+            });
             return;
         }
     };
@@ -206,16 +221,28 @@ pub fn load() {
     let parsed = match Json::parse(text) {
         Some(j) => j,
         None => {
-            eprintln!(
-                "警告：配置文件不是合法 JSON，已忽略 {}（会用默认值）",
+            let msg = format!(
+                "配置文件不是合法 JSON，已忽略 {}（会用默认值）",
                 path.display()
             );
+            eprintln!("警告：{msg}");
+            with(|c| {
+                // 关键：保留原文件，下一次保存直接拒绝，避免默认值把坏文件洗掉
+                c.read_only = true;
+                c.load_error = Some(msg);
+            });
             return;
         }
     };
     let obj = match parsed {
         Json::Object(o) => o,
-        _ => return,
+        _ => {
+            with(|c| {
+                c.read_only = true;
+                c.load_error = Some(format!("配置文件顶层不是对象：{}", path.display()));
+            });
+            return;
+        }
     };
 
     with(|c| {
@@ -245,6 +272,17 @@ pub fn load() {
 /// 写配置文件（GUI 的「设置」页会用；CLI 只读不写，但保留这个能力）。
 pub fn save() -> io::Result<()> {
     let path = config_path();
+    let (read_only, load_error) = with(|c| (c.read_only, c.load_error.clone()));
+    if read_only {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "配置文件损坏，已拒绝覆盖：{}\n  {}\n  请先修好或删掉这个文件，再重新保存。",
+                path.display(),
+                load_error.unwrap_or_default()
+            ),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -268,7 +306,28 @@ pub fn save() -> io::Result<()> {
         .collect();
     s.push_str(&items.join(",\n"));
     s.push_str("\n  }\n}\n");
-    std::fs::write(path, s)
+    write_atomic(&path, &s)
+}
+
+/// 先写临时文件，再留一份 .bak，最后 rename 落位；避免写到一半断电留下半截 JSON。
+fn write_atomic(path: &Path, content: &str) -> io::Result<()> {
+    let file_name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "photoflow.json".into());
+    let tmp = path.with_file_name(format!(".{file_name}.tmp"));
+    std::fs::write(&tmp, content)?;
+    let result = (|| -> io::Result<()> {
+        if path.exists() {
+            let bak = path.with_file_name(format!("{file_name}.bak"));
+            std::fs::copy(path, &bak)?;
+        }
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn json_str(v: &str) -> String {
@@ -510,6 +569,23 @@ mod tests {
             },
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn atomic_save_keeps_backup_and_content() {
+        let dir = std::env::temp_dir().join(format!("pf-cfg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photoflow.json");
+        std::fs::write(&path, "old").unwrap();
+        write_atomic(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("photoflow.json.bak")).unwrap(),
+            "old"
+        );
+        assert!(!dir.join(".photoflow.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

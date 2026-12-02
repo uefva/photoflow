@@ -107,20 +107,37 @@ fn stat_batch(d: &naming::Dirs, batch: &str) -> BatchStat {
 
 /// 一个批次的统计。批次名先过路径安全校验。
 pub fn batch_stat(root: &Path, batch: &str) -> Result<BatchStat, String> {
+    naming::reset_scan_errors();
     let d = naming::check_root(root)?;
     // 只借 batch_dir 做校验，不要求目录真的存在
     batch_dir(&d.raw, batch)?;
-    Ok(stat_batch(&d, batch))
+    let stat = stat_batch(&d, batch);
+    let errors = naming::take_scan_errors();
+    if !errors.is_empty() {
+        return Err(format!(
+            "读取批次时有个目录读不到（{}），结果不可信；请检查网络盘或目录权限。",
+            errors[0].display()
+        ));
+    }
+    Ok(stat)
 }
 
 /// 所有出现过的批次，从新到旧。
 pub fn list_stats(root: &Path) -> Result<Vec<BatchStat>, String> {
+    naming::reset_scan_errors();
     let d = naming::check_root(root)?;
     let mut names: BTreeSet<String> = BTreeSet::new();
     for folder in [&d.raw, &d.jpg, &d.ed, &d.arc, &d.vid] {
         names.extend(batch_name_list(folder));
     }
     let mut out: Vec<BatchStat> = names.iter().map(|n| stat_batch(&d, n)).collect();
+    let errors = naming::take_scan_errors();
+    if !errors.is_empty() {
+        return Err(format!(
+            "读取批次列表时有个目录读不到（{}），结果不可信；请检查网络盘或目录权限。",
+            errors[0].display()
+        ));
+    }
     out.reverse(); // BTreeSet 升序，倒过来让最近的在前面
     Ok(out)
 }

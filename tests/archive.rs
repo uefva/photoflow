@@ -694,3 +694,24 @@ fn doctor_video_duplicates_follow_strict_switch() {
     assert!(!out.contains("快速判定"), "严格模式不能走快速路径：{out}");
     assert!(out.contains("内容相同的重复文件"), "{out}");
 }
+
+#[cfg(unix)]
+#[test]
+fn ingest_aborts_when_source_subdir_is_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+    let lib = Lib::new("scanerr");
+    let card = lib.root.join("_card");
+    fs::create_dir_all(card.join("locked")).unwrap();
+    fs::write(card.join("A.JPG"), b"a").unwrap();
+    fs::write(card.join("locked/B.JPG"), b"b").unwrap();
+    fs::set_permissions(card.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let (code, out) = lib.run(&["ingest", card.to_str().unwrap(), lib.batch(), "--apply"]);
+    let _ = fs::set_permissions(card.join("locked"), fs::Permissions::from_mode(0o755));
+    assert_eq!(code, 2, "源目录读不到必须中止：{out}");
+    assert!(out.contains("扫描源目录时有目录读不到"), "{out}");
+    assert!(
+        !lib.root.join(DIR_JPG).join(lib.batch()).join("A.JPG").exists(),
+        "中止后不能先复制一部分：{out}"
+    );
+}

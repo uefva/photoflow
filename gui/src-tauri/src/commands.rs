@@ -33,6 +33,8 @@ pub struct UiState {
     pub config_path: String,
     /// 查重严格模式（关掉 mtime 快速路径）
     pub strict: bool,
+    /// 配置文件损坏时的原因（界面要显示出来，不能只写 stderr）
+    pub config_error: Option<String>,
 }
 
 #[tauri::command]
@@ -63,6 +65,7 @@ pub fn get_state() -> UiState {
         default_dirs,
         config_path: config::config_path().to_string_lossy().to_string(),
         strict: config::strict(),
+        config_error: config::load_error(),
     }
 }
 
@@ -295,6 +298,7 @@ pub fn list_batch(root: String, batch: String) -> Result<BatchView, String> {
     if root.as_os_str().is_empty() {
         return Err("还没设置照片库根目录".into());
     }
+    naming::reset_scan_errors();
     let d = naming::dirs(&root);
     // 用 batch_dir 校验批次名，防止 ../ 之类越界
     let raw = naming::batch_dir(&d.raw, &batch)?;
@@ -303,14 +307,22 @@ pub fn list_batch(root: String, batch: String) -> Result<BatchView, String> {
     let arc = naming::batch_dir(&d.arc, &batch)?;
     let vid = naming::batch_dir(&d.vid, &batch)?;
 
-    Ok(BatchView {
+    let view = BatchView {
         batch,
         raw: dir_view(&raw),
         jpg: dir_view(&jpg),
         ed: dir_view(&ed),
         arc: dir_view(&arc),
         vid: dir_view(&vid),
-    })
+    };
+    let errors = naming::take_scan_errors();
+    if !errors.is_empty() {
+        return Err(format!(
+            "读取批次时有个目录读不到（{}），结果不可信。",
+            errors[0].display()
+        ));
+    }
+    Ok(view)
 }
 
 #[derive(Deserialize)]
@@ -345,9 +357,113 @@ struct ProgressEvent {
     unit: String,
 }
 
+
+/// Windows：把子进程放进一个「GUI 退出就杀掉」的 Job Object。
+/// 即使界面被任务管理器强杀，CLI 子进程也不会留在后台继续搬文件。
+#[cfg(windows)]
+mod job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: u32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    }
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    static JOB: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+
+    fn handle() -> *mut c_void {
+        let existing = JOB.load(Ordering::Relaxed);
+        if !existing.is_null() {
+            return existing;
+        }
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return job;
+            }
+            let mut info = ExtendedLimitInformation::default();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let ok = SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<ExtendedLimitInformation>() as u32,
+            );
+            if ok == 0 {
+                return std::ptr::null_mut();
+            }
+            JOB.store(job, Ordering::Relaxed);
+            job
+        }
+    }
+
+    pub fn attach(child: &Child) {
+        let job = handle();
+        if job.is_null() {
+            return;
+        }
+        unsafe {
+            let _ = AssignProcessToJobObject(job, child.as_raw_handle() as *mut c_void);
+        }
+    }
+}
+
 /// 当前正在跑的子进程 PID（0 表示没有），以及「是否被用户取消」。
 static RUN_PID: AtomicU32 = AtomicU32::new(0);
 static CANCELLED: AtomicBool = AtomicBool::new(false);
+
+pub fn is_running() -> bool {
+    RUN_PID.load(Ordering::Relaxed) != 0
+}
 
 /// 取消当前任务：Windows 用 taskkill 连子进程树一起结束，Unix 发 SIGTERM。
 /// 返回是否真的找到了正在跑的任务。
@@ -412,6 +528,8 @@ fn run_blocking(app: AppHandle, exe: PathBuf, argv: Vec<String>) -> Result<RunRe
         .spawn()
         .map_err(|e| format!("启动失败：{e}"))?;
     RUN_PID.store(child.id(), Ordering::Relaxed);
+    #[cfg(windows)]
+    job::attach(&child);
 
     // stderr 单独一个线程收：正常路径它基本是空的，只有 die 才会写，
     // 但不能不读——管道写满子进程会卡住。

@@ -9,6 +9,9 @@
 
 mod commands;
 
+use std::time::Duration;
+use tauri::Manager;
+
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
 
@@ -31,6 +34,30 @@ fn main() {
             commands::pick_directory,
             commands::open_path,
         ])
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if !commands::is_running() {
+                    return;
+                }
+                // 关窗不能把任务留在后台继续跑：先拦下关闭、取消子进程，
+                // 等它真的退出后再关窗。最多等 20 秒，避免卡死在关窗上。
+                api.prevent_close();
+                commands::cancel_run();
+                let app = window.app_handle().clone();
+                let label = window.label().to_string();
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        if !commands::is_running() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if let Some(w) = app.get_webview_window(&label) {
+                        let _ = w.close();
+                    }
+                });
+            }
+        })
         .run(tauri::generate_context!())
         .expect("photoflow 启动失败");
 }

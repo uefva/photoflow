@@ -92,6 +92,7 @@ fn logged_names(log_dir: &Path) -> HashSet<String> {
 }
 
 fn build_plan(root: &Path, batch: &str) -> Result<ArchivePlan, String> {
+    naming::reset_scan_errors();
     let d = naming::check_root(root)?;
     let ed_dir = batch_dir(&d.ed, batch)?;
     let jpg_dir = batch_dir(&d.jpg, batch)?;
@@ -319,6 +320,18 @@ fn build_plan(root: &Path, batch: &str) -> Result<ArchivePlan, String> {
         })
         .collect();
     p.token = plan::token(&rows);
+    let scan_errors = naming::take_scan_errors();
+    if !scan_errors.is_empty() {
+        let mut msg = String::from("扫描目录时有目录读不到，已中止归档（避免把读不到的原图当成「找不到」）：\n");
+        for p in scan_errors.iter().take(10) {
+            msg.push_str(&format!("  {}\n", p.display()));
+        }
+        if scan_errors.len() > 10 {
+            msg.push_str(&format!("  …… 另有 {} 个\n", scan_errors.len() - 10));
+        }
+        msg.push_str("请检查网络盘连接和目录权限后重跑。");
+        return Err(msg);
+    }
     Ok(p)
 }
 

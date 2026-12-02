@@ -139,8 +139,31 @@ pub enum Failure {
     Partial,
 }
 
+/// 父进程关掉管道后，`println!` 会 panic（Broken pipe）。这里把它转成安静退出，
+/// 不让 CLI 以 101/panic 收场。
+fn install_pipe_guard() {
+    use std::sync::Once;
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let default = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let msg = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            if msg.contains("Broken pipe") || msg.contains("failed printing to stdout") {
+                std::process::exit(130);
+            }
+            default(info);
+        }));
+    });
+}
+
 /// 跑一次命令行。`argv` 是去掉程序名之后的参数。
 pub fn run(argv: Vec<String>) -> i32 {
+    install_pipe_guard();
     config::load();
 
     let args = match parse_args(&argv) {

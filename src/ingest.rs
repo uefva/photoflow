@@ -143,7 +143,20 @@ fn run_inner(
     let dst_jpg = batch_dir(&d.jpg, batch)?;
     let dst_vid = batch_dir(&d.vid, batch)?;
 
+    naming::reset_scan_errors();
     let files = naming::iter_files(src);
+    let scan_errors = naming::take_scan_errors();
+    if !scan_errors.is_empty() {
+        let mut msg = String::from("扫描源目录时有目录读不到，已中止（宁可跑不成，也不能少导）：\n");
+        for p in scan_errors.iter().take(10) {
+            msg.push_str(&format!("  {}\n", p.display()));
+        }
+        if scan_errors.len() > 10 {
+            msg.push_str(&format!("  …… 另有 {} 个\n", scan_errors.len() - 10));
+        }
+        msg.push_str("请检查读卡器/网络盘连接和目录权限后重跑。");
+        return Err(msg);
+    }
 
     // 卡里所有会被导入的文件名，先收齐。改名时必须绕开它们：
     // 卡里本来就有一张 DSC1_2.jpg 的时候，改名改出来的 DSC1_2.jpg 会把它顶掉。

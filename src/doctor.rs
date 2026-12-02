@@ -40,6 +40,7 @@ fn detail(done: usize, phase: &str, path: &std::path::Path) {
 }
 
 pub fn run(root: &Path) -> Result<(), String> {
+    naming::reset_scan_errors();
     let d = naming::check_root(root)?;
     let mut issues = 0usize;
 
@@ -210,7 +211,7 @@ pub fn run(root: &Path) -> Result<(), String> {
                 .collect();
             dirs.sort();
             for dir in dirs {
-                if iter_files(&dir).is_empty() {
+                if naming::dir_is_empty(&dir) {
                     empty.push(dir);
                 }
             }
@@ -535,6 +536,19 @@ pub fn run(root: &Path) -> Result<(), String> {
         issues += 1;
     }
 
+    let scan_errors = naming::take_scan_errors();
+    if !scan_errors.is_empty() {
+        println!("-- 有目录读不到（结果可能偏少） --");
+        for p in scan_errors.iter().take(30) {
+            println!("{}{}", ui::C_WARN, p.display());
+        }
+        if scan_errors.len() > 30 {
+            println!("       …… 另有 {} 个", scan_errors.len() - 30);
+        }
+        println!("       这些目录里的文件没有被统计，修好权限/连接后请重跑。");
+        issues += scan_errors.len();
+        println!();
+    }
     mark(100, "完成");
     if issues == 0 {
         println!("{}没发现问题。", ui::C_OK);
